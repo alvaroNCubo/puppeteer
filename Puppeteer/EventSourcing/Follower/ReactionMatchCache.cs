@@ -7,7 +7,7 @@ using System.Text;
 namespace Puppeteer.EventSourcing.Follower
 {
 	// B.2: per-Reaction match cache keyed by (Pattern, parsed Program AST,
-	// initial captured variables signature, expose data JSON). On cache hit
+	// initial captured variables signature, Program parameters signature). On cache hit
 	// the hot path is O(hash + dict lookup): the matcher is not invoked and
 	// the cached captures are written back into the caller's Parameters.
 	// Negative caching is mandatory — a stored entry with Matched=false
@@ -92,10 +92,9 @@ namespace Puppeteer.EventSourcing.Follower
 		private readonly Program program;
 		private readonly string initialVarsSignature;
 		private readonly string programParametersSignature;
-		private readonly string exposeDataJson;
 		private readonly int hashCode;
 
-		internal MatchCacheKey(Pattern pattern, Program program, string initialVarsSignature, string programParametersSignature, string exposeDataJson)
+		internal MatchCacheKey(Pattern pattern, Program program, string initialVarsSignature, string programParametersSignature)
 		{
 			ArgumentNullException.ThrowIfNull(pattern);
 			ArgumentNullException.ThrowIfNull(program);
@@ -104,7 +103,6 @@ namespace Puppeteer.EventSourcing.Follower
 			this.program = program;
 			this.initialVarsSignature = initialVarsSignature ?? string.Empty;
 			this.programParametersSignature = programParametersSignature ?? string.Empty;
-			this.exposeDataJson = exposeDataJson ?? string.Empty;
 
 			HashCode hc = new HashCode();
 			hc.Add(RuntimeHelpers.GetHashCode(pattern));
@@ -124,7 +122,6 @@ namespace Puppeteer.EventSourcing.Follower
 			// dimension the cache would incorrectly elide events whose
 			// arguments differ from the first one observed.
 			hc.Add(this.programParametersSignature, StringComparer.Ordinal);
-			hc.Add(this.exposeDataJson, StringComparer.Ordinal);
 			hashCode = hc.ToHashCode();
 		}
 
@@ -132,7 +129,6 @@ namespace Puppeteer.EventSourcing.Follower
 		internal Program Program => program;
 		internal string InitialVarsSignature => initialVarsSignature;
 		internal string ProgramParametersSignature => programParametersSignature;
-		internal string ExposeDataJson => exposeDataJson;
 
 		public bool Equals(MatchCacheKey other)
 		{
@@ -142,8 +138,7 @@ namespace Puppeteer.EventSourcing.Follower
 			if (!ReferenceEquals(pattern, other.pattern)) return false;
 			if (!ReferenceEquals(program, other.program)) return false;
 			if (!string.Equals(initialVarsSignature, other.initialVarsSignature, StringComparison.Ordinal)) return false;
-			if (!string.Equals(programParametersSignature, other.programParametersSignature, StringComparison.Ordinal)) return false;
-			return string.Equals(exposeDataJson, other.exposeDataJson, StringComparison.Ordinal);
+			return string.Equals(programParametersSignature, other.programParametersSignature, StringComparison.Ordinal);
 		}
 
 		public override bool Equals(object obj) => Equals(obj as MatchCacheKey);

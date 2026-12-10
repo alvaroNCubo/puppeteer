@@ -10,12 +10,14 @@ namespace Puppeteer.EventSourcing.Follower
 	{
 		private readonly Program program;
 		private readonly ActorHandler.ConcurrentParametersPool parametersPool;
-		private string exposeDataJson;
 		private string scriptText;
+		// The free identifiers of the pattern being matched that another Seek also uses.
+		private IReadOnlySet<string> memoryOnlyNames = new HashSet<string>();
 		private readonly HashSet<int> usedMemberAccessIndices = new HashSet<int>();
 		private readonly HashSet<int> usedMethodCallIndices = new HashSet<int>();
 		private readonly HashSet<int> usedTellStatementIndices = new HashSet<int>();
-		private readonly HashSet<int> usedTellAckStatementIndices = new HashSet<int>();
+		private readonly HashSet<int> usedDeliveredIndices = new HashSet<int>();
+		private readonly HashSet<int> usedUndeliveredIndices = new HashSet<int>();
 		internal PatternMatcher(Program program, ActorHandler.ConcurrentParametersPool parametersPool)
 		{
 			ArgumentNullException.ThrowIfNull(program);
@@ -29,12 +31,11 @@ namespace Puppeteer.EventSourcing.Follower
 		{
 			this.scriptText = scriptText;
 		}
-		internal Parameters Match(PatternListNode patternAst, Parameters initialCapturedVariables = null, string exposeDataJson = null)
+		internal Parameters Match(PatternListNode patternAst, Parameters initialCapturedVariables = null)
 		{
 			ArgumentNullException.ThrowIfNull(patternAst);
 
-			// Keep the ExposeData JSON to use it when matching ExposeNode.
-			this.exposeDataJson = exposeDataJson;
+			this.memoryOnlyNames = patternAst.MemoryOnlyNames;
 
 			// IMPORTANT: clear the previous script's info before preparing the match.
 			// This prevents method calls and parameter values from accumulating when
@@ -72,7 +73,8 @@ namespace Puppeteer.EventSourcing.Follower
 			usedMemberAccessIndices.Clear();
 			usedMethodCallIndices.Clear();
 			usedTellStatementIndices.Clear();
-			usedTellAckStatementIndices.Clear();
+			usedDeliveredIndices.Clear();
+			usedUndeliveredIndices.Clear();
 
 			// Track position to ensure sequential matching
 			int lastMatchedPosition = -1;
@@ -137,9 +139,6 @@ namespace Puppeteer.EventSourcing.Follower
 				case PartialPatternNode partialPattern:
 					return MatchPartialPattern(partialPattern, patternAst, capturedVariables, usedMemberAccessIndices, usedMethodCallIndices, ref lastMatchedPosition);
 
-			case ExposeNode exposeNode:
-				return MatchExposeNode(exposeNode, patternAst, capturedVariables, ref lastMatchedPosition);
-
 				case GuardedExpressionNode guarded:
 					return MatchGuardedExpression(guarded, patternAst, capturedVariables, usedMemberAccessIndices, usedMethodCallIndices, ref lastMatchedPosition);
 
@@ -148,13 +147,16 @@ namespace Puppeteer.EventSourcing.Follower
 
 				// Plan 7 of the Tell primitive roadmap: tell-shaped patterns
 				// dispatch to dedicated routines that compare against the
-				// script-side ScriptTellStatement / ScriptTellAckStatement
+				// script-side ScriptTellStatement / ScriptDeliveredStatement
 				// records the pattern AST collected during PreparePatternMatching.
 				case TellPatternNode tellPattern:
 					return MatchTellPattern(tellPattern, patternAst, capturedVariables, ref lastMatchedPosition);
 
-				case TellAckPatternNode tellAckPattern:
-					return MatchTellAckPattern(tellAckPattern, patternAst, capturedVariables, ref lastMatchedPosition);
+				case DeliveredPatternNode tellAckPattern:
+					return MatchDeliveredPattern(tellAckPattern, patternAst, capturedVariables, ref lastMatchedPosition);
+
+				case UndeliveredPatternNode unackPattern:
+					return MatchUndeliveredPattern(unackPattern, patternAst, capturedVariables, ref lastMatchedPosition);
 
 				default:
 					return false;
@@ -173,8 +175,12 @@ namespace Puppeteer.EventSourcing.Follower
 				ScriptTellStatement script = patternAst.ScriptTellStatements[i];
 				if (script.Position <= lastMatchedPosition) continue;
 
-				if (!string.Equals(script.MessageName, pattern.MessageName, StringComparison.Ordinal)) continue;
-				if (!string.Equals(script.Addressee, pattern.Addressee, StringComparison.Ordinal)) continue;
+				// Through MatchOrConstraintParameter, not string equality: a literal here
+				// still pins the name exactly as before, and a $variable already bound at
+				// an earlier Seek becomes a constraint — which is what lets a ThenSeek
+				// correlate the role it saw rather than hardcode one.
+				if (!MatchOrConstraintParameter(pattern.MessageName, script.MessageName, capturedVariables)) continue;
+				if (!MatchOrConstraintParameter(pattern.Addressee, script.Addressee, capturedVariables)) continue;
 				if (script.WithValues.Length != pattern.WithParameters.Count) continue;
 
 				// Snapshot capturedVariables in case sub-matches partially fill it
@@ -188,7 +194,10 @@ namespace Puppeteer.EventSourcing.Follower
 				bool argsMatch = true;
 				for (int a = 0; a < pattern.WithParameters.Count; a++)
 				{
-					if (!MatchOrConstraintParameter(pattern.WithParameters[a], script.WithValues[a], capturedVariables))
+					bool matched = script.WithValues[a] is TypedValuePlaceholder placeholder
+						? MatchStaticallyUnknownValue(pattern.WithParameters[a], placeholder.ValueType)
+						: MatchOrConstraintParameter(pattern.WithParameters[a], script.WithValues[a], capturedVariables);
+					if (!matched)
 					{
 						argsMatch = false;
 						break;
@@ -198,7 +207,10 @@ namespace Puppeteer.EventSourcing.Follower
 
 				if (pattern.OnceParameter != null)
 				{
-					if (!MatchOrConstraintParameter(pattern.OnceParameter, script.EnvelopeId, capturedVariables)) continue;
+					bool matched = script.EnvelopeId == null
+						? MatchStaticallyUnknownValue(pattern.OnceParameter, typeof(string))
+						: MatchOrConstraintParameter(pattern.OnceParameter, script.EnvelopeId, capturedVariables);
+					if (!matched) continue;
 				}
 
 				usedTellStatementIndices.Add(i);
@@ -209,25 +221,44 @@ namespace Puppeteer.EventSourcing.Follower
 		}
 
 		// Plan 7 of the Tell primitive roadmap: match an ack pattern against the
-		// script's ScriptTellAckStatement entries.
-		private bool MatchTellAckPattern(TellAckPatternNode pattern, PatternListNode patternAst, MatchParameters capturedVariables, ref int lastMatchedPosition)
+		// script's ScriptDeliveredStatement entries.
+		private bool MatchUndeliveredPattern(UndeliveredPatternNode pattern, PatternListNode patternAst, MatchParameters capturedVariables, ref int lastMatchedPosition)
 		{
-			for (int i = 0; i < patternAst.ScriptTellAckStatements.Count; i++)
+			for (int i = 0; i < patternAst.ScriptUndeliveredStatements.Count; i++)
 			{
-				if (usedTellAckStatementIndices.Contains(i)) continue;
-				ScriptTellAckStatement script = patternAst.ScriptTellAckStatements[i];
+				if (usedUndeliveredIndices.Contains(i)) continue;
+				ScriptUndeliveredStatement script = patternAst.ScriptUndeliveredStatements[i];
+				if (script.Position <= lastMatchedPosition) continue;
+
+				if (!MatchOrConstraintParameter(pattern.EnvelopeIdParameter, script.EnvelopeId, capturedVariables)) continue;
+				if (pattern.Addressee != null
+					&& !MatchOrConstraintParameter(pattern.Addressee, script.Addressee, capturedVariables)) continue;
+
+				usedUndeliveredIndices.Add(i);
+				lastMatchedPosition = script.Position;
+				return true;
+			}
+			return false;
+		}
+
+		private bool MatchDeliveredPattern(DeliveredPatternNode pattern, PatternListNode patternAst, MatchParameters capturedVariables, ref int lastMatchedPosition)
+		{
+			for (int i = 0; i < patternAst.ScriptDeliveredStatements.Count; i++)
+			{
+				if (usedDeliveredIndices.Contains(i)) continue;
+				ScriptDeliveredStatement script = patternAst.ScriptDeliveredStatements[i];
 				if (script.Position <= lastMatchedPosition) continue;
 
 				if (!MatchOrConstraintParameter(pattern.AckIdParameter, script.AckId, capturedVariables)) continue;
 
 				if (pattern.FromAddressee != null)
 				{
-					if (!string.Equals(script.FromAddressee, pattern.FromAddressee, StringComparison.Ordinal)) continue;
+					if (!MatchOrConstraintParameter(pattern.FromAddressee, script.FromAddressee, capturedVariables)) continue;
 					if (pattern.FromAddresseeInstanceParameter != null
 						&& !MatchOrConstraintParameter(pattern.FromAddresseeInstanceParameter, script.FromAddresseeInstanceValue, capturedVariables)) continue;
 				}
 
-				usedTellAckStatementIndices.Add(i);
+				usedDeliveredIndices.Add(i);
 				lastMatchedPosition = script.Position;
 				return true;
 			}
@@ -238,8 +269,25 @@ namespace Puppeteer.EventSourcing.Follower
 		// constraint semantics — a VariableParameterNode that has already been
 		// captured at a prior Seek is treated as a constraint (script value
 		// must equal the captured value), not a re-capture. This is what makes
-		// `OnSeek tell ... id $tid` -> `ThenSeek tell ack $tid` correlate the
+		// `OnSeek tell ... id $tid` -> `ThenSeek delivered $tid` correlate the
 		// envelope id across the two seeks.
+		// A tell position whose value exists only while the body runs (a local, a call,
+		// arithmetic) is known to the static matcher by its type alone: a wildcard or a
+		// typed position accepts it, while a capture, a constraint or a literal would need
+		// the value, so they do not match it.
+		private bool MatchStaticallyUnknownValue(ParameterNode patternParam, Type valueType)
+		{
+			switch (patternParam)
+			{
+				case WildcardParameterNode:
+					return true;
+				case TypedParameterNode typed:
+					return AreTypesCompatible(typed.ParameterType, valueType);
+				default:
+					return false;
+			}
+		}
+
 		private bool MatchOrConstraintParameter(ParameterNode patternParam, object scriptValue, MatchParameters capturedVariables)
 		{
 			if (patternParam == null) return false;
@@ -529,6 +577,11 @@ namespace Puppeteer.EventSourcing.Follower
 					// whether it is a previously captured variable (free pattern).
 					if (!string.IsNullOrEmpty(instanceAccess.InstanceName) && instanceAccess.InstanceName != "_")
 					{
+						if (scriptMethodCall.TargetIsLocal && patternAst.MemoryOnlyNames.Contains(instanceAccess.InstanceName))
+						{
+							continue; // A local of this script cannot be the name another Seek correlates with.
+						}
+
 						// Check whether instanceName was captured earlier.
 						if (capturedVariables.ContainsParameter(instanceAccess.InstanceName))
 						{
@@ -585,6 +638,10 @@ namespace Puppeteer.EventSourcing.Follower
 						scriptAccess.TargetName != instanceAccess.InstanceName)
 					{
 						continue;
+					}
+					if (scriptAccess.TargetIsLocal && !string.IsNullOrEmpty(instanceAccess.InstanceName) && patternAst.MemoryOnlyNames.Contains(instanceAccess.InstanceName))
+					{
+						continue; // A local of this script cannot be the name another Seek correlates with.
 					}
 
 					// 3. Check that the member matches.
@@ -758,8 +815,23 @@ namespace Puppeteer.EventSourcing.Follower
 				requiredType = ResolveType(typeName);
 			}
 
+			bool correlatesAcrossSeeks = !string.IsNullOrEmpty(actualVarName) && actualVarName != "_" && !actualVarName.StartsWith("$")
+				&& patternAst.MemoryOnlyNames.Contains(actualVarName);
+
 			foreach (var scriptAssignment in patternAst.ScriptAssignments)
 			{
+				// `keep o = ...;` matches only the declaration of the slot.
+				if (assignment.IsKeep && !scriptAssignment.IsKeepDeclaration)
+				{
+					continue;
+				}
+				// A name another Seek correlates with is the same storage in two scripts only
+				// when it is a slot of puppet memory.
+				if (correlatesAcrossSeeks && scriptAssignment.TargetIsLocal)
+				{
+					continue;
+				}
+
 				if (requiredType != null)
 				{
 					if (scriptAssignment.TargetType != requiredType &&
@@ -1117,10 +1189,11 @@ namespace Puppeteer.EventSourcing.Follower
 				// can never observe the value that existed when the command executed. Such a
 				// capture could therefore only ever fail the match silently; surface it as an
 				// authoring error the moment the usage is detected, and steer the author toward
-				// Expose (which IS persisted per invocation and is thus readable at match time).
+				// an Eval parameter (whose value IS journaled with the invocation and is thus
+				// readable at match time).
 				if (IsValueCaptureNode(parameterNode, out string captureName))
 				{
-					throw new LanguageException($"Cannot match an OUT parameter '{outMarker.ParameterName}' by capturing its value into '{captureName}'. OUT parameter values are ephemeral: they are not journaled with the invocation, so a Reaction that runs after the command cannot read them. To capture this value, Expose it in the command and match the exposed alias instead (e.g. expose ... as '{outMarker.ParameterName}';), or match the OUT position with a wildcard (_) or by its identifier ({outMarker.ParameterName}:{outMarker.ValueType.Name}).");
+					throw new LanguageException($"Cannot match an OUT parameter '{outMarker.ParameterName}' by capturing its value into '{captureName}'. OUT parameter values are ephemeral: they are not journaled with the invocation, so a Reaction that runs after the command cannot read them. To capture this value, carry it in an Eval parameter (its value is journaled with the invocation) and capture over that parameter, or match the OUT position with a wildcard (_) or by its identifier ({outMarker.ParameterName}:{outMarker.ValueType.Name}).");
 				}
 				// Wildcards and non-capturing TypedParameterNodes (match by type or by
 				// identifier, no value bind) can match OUT parameters.
@@ -1150,23 +1223,22 @@ namespace Puppeteer.EventSourcing.Follower
 					//        — captured, and typed from the method SIGNATURE (see
 					//        CoerceCapturedValueToParameterType), not the literal's parse type.
 					//     2. an @PARAMETER reference (id.IsParameter) — its value travels in
-					//        the invocation row and resolves to a concrete value.
-					//     3. an EXPOSE label (`expose x 'l'`, capture over 'l') — handled by
-					//        the expose path (CaptureExposeValue), not here.
+					//        the invocation row and resolves to a concrete value. An Eval
+					//        parameter is the way to journal a value the command computes.
 					//
 					//   NOT CAPTURABLE (arrives as a TypedValuePlaceholder — no journaled value):
-					//     4. a GLOBAL/LOCAL VARIABLE (`Sale(..., x)` where x is not a param):
+					//     3. a GLOBAL/LOCAL VARIABLE (`Sale(..., x)` where x is not a param):
 					//        placeholder carrying the identifier NAME. Its value existed only
 					//        in the (now gone) command runtime; the matcher cannot recover it.
-					//     5. an OPERATED / DERIVED expression (`x + 'A'`, `foo(bar())`):
+					//     4. an OPERATED / DERIVED expression (`x + 'A'`, `foo(bar())`):
 					//        placeholder with no name. Same reason.
-					//     (4) and (5) are AUTHORING errors -> hard PatternCaptureException. The
-					//     author must `expose` the value and capture the label instead.
+					//     (3) and (4) are AUTHORING errors -> hard PatternCaptureException. The
+					//     author must carry the value in an Eval parameter and capture over it.
 					//
 					//   NO-MATCH (fail gracefully, NOT a hard error):
-					//     6. a genuine NULL value — a null is data, not an authoring mistake
+					//     5. a genuine NULL value — a null is data, not an authoring mistake
 					//        (a648232 contract); a later event may carry a value.
-					//     7. a DECLARED PARAMETER whose value failed to resolve at this moment
+					//     6. a DECLARED PARAMETER whose value failed to resolve at this moment
 					//        (name is in the action's parameter signature). A legitimate
 					//        capturable position with a transiently-absent value — a
 					//        framework/data resolution issue, distinguished from a variable via
@@ -1222,25 +1294,24 @@ namespace Puppeteer.EventSourcing.Follower
 							return false;
 						}
 
-						// Cases 4 & 5: a genuine global/local VARIABLE or an OPERATED expression.
+						// Cases 3 & 4: a genuine global/local VARIABLE or an OPERATED expression.
 						// There is no journaled value to bind — HARD ERROR (authoring).
 						string captureName = variable.VariableName.StartsWith("$") ? variable.VariableName.Substring(1) : variable.VariableName;
 						string observed = notBindable.VariableName != null
 							? $"the global/local variable '{notBindable.VariableName}'"
 							: "an operated or derived expression";
-						string exposeName = notBindable.VariableName ?? "value";
 						throw new PatternCaptureException(
 							$"Pattern capture '${captureName}' has no value to bind: the observed argument is {observed}, "
 							+ "not a literal written at the call position nor a parameter (@name), so no value was captured. "
 							+ "The matcher reads captured values from the journal and never re-runs the command "
 							+ "(Reactions never compute), so a variable's runtime value — which existed only during the "
 							+ "original command — is gone by match time. "
-							+ $"Expose it in the command (e.g. `expose {exposeName} '{exposeName}';`) and capture over the "
-							+ "exposed label instead. (If this argument is a parameter whose value failed to resolve, that is "
+							+ "Carry the value in an Eval parameter of the command, so it is journaled with the invocation, "
+							+ "and capture over that parameter instead. (If this argument is a parameter whose value failed to resolve, that is "
 							+ "a resolution issue, not a capture over a variable.)");
 					}
 
-					// Case 6: a genuine null value. A null is data, not an authoring mistake;
+					// Case 5: a genuine null value. A null is data, not an authoring mistake;
 					// a $-capture cannot bind null, so the match simply FAILS here (it does not
 					// throw, and it does not fabricate an "incomplete complete match" that would
 					// later blow up in the Causation body). Keeping this a no-match lets a live
@@ -1303,6 +1374,11 @@ namespace Puppeteer.EventSourcing.Follower
 
 						if (typeMatches && !string.IsNullOrEmpty(typed.ParameterName) && typed.ParameterName != "_" && !typed.ParameterName.StartsWith("$"))
 						{
+							if (placeholder.IsLocal && memoryOnlyNames.Contains(typed.ParameterName))
+							{
+								return false; // A local of this script cannot be the name another Seek correlates with.
+							}
+
 							// Free pattern nested inside a parameter.
 							if (capturedVariables.ContainsParameter(typed.ParameterName))
 							{
@@ -1663,344 +1739,6 @@ namespace Puppeteer.EventSourcing.Follower
 				return new LiteralDateTime((DateTime)value);
 
 			throw new InvalidOperationException($"Cannot create a literal for type '{valueType.Name}' inside a guard.");
-		}
-
-		// Match for Expose patterns.
-		// A single 'expose' statement can publish a comma list of pairs, so the node carries
-		// that list and every pair must match for the node to match: the statement asserts all
-		// of them, so a pattern naming an alias the entry never exposed describes another
-		// statement. Examples:
-		//   expose _:int total;      → match alias "total" with type int.
-		//   expose 100 total;        → match alias "total" with literal value 100.
-		//   expose _ total;          → match any value at alias "total".
-		//   expose $x total;          → capture the alias "total" value into $x (Step 13, pending).
-		//   expose $x total, $y tax;  → capture both aliases, both required.
-		private bool MatchExposeNode(ExposeNode exposeNode, PatternListNode patternAst, MatchParameters capturedVariables, ref int lastMatchedPosition)
-		{
-			if (exposeNode == null) return false;
-			if (string.IsNullOrEmpty(exposeDataJson)) return false;
-
-			foreach (var pair in exposeNode.Pairs)
-			{
-				if (!MatchExposePair(pair, capturedVariables)) return false;
-			}
-
-			return true;
-		}
-
-		private bool MatchExposePair(ExposePairNode pair, MatchParameters capturedVariables)
-		{
-#if DEBUG
-			System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Matching ExposeNode for alias: {pair.Alias}");
-#endif
-
-			// Look up the alias in the expose JSON.
-			var aliasValue = FindAliasInExposeJson(exposeDataJson, pair.Alias);
-			if (aliasValue == null)
-			{
-#if DEBUG
-				System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Alias '{pair.Alias}' not found in ExposeData");
-#endif
-				return false;
-			}
-
-#if DEBUG
-			System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Found alias '{pair.Alias}' with value: {aliasValue}");
-#endif
-
-			// Evaluate the pattern expression against the located value.
-			switch (pair.Expression)
-			{
-				case WildcardParameterNode:
-					// expose _ total; → match any value.
-#if DEBUG
-					System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Wildcard match - always succeeds");
-#endif
-					return true;
-
-				case TypedParameterNode typedParam:
-					// Check whether this is a typed capture: expose $x:int total;
-					if (typedParam.ParameterName != null && typedParam.ParameterName.StartsWith("$"))
-					{
-						// Typed capture.
-						return CaptureExposeValue(pair.Alias, typedParam.ParameterName, typedParam.ParameterType, capturedVariables);
-					}
-					else
-					{
-						// expose _:int total; → type-only match (Step 12).
-						Type expectedType = typedParam.ParameterType;
-						Type actualType = aliasValue.GetType();
-
-						// Compare types.
-						bool typeMatches = expectedType.IsAssignableFrom(actualType) || actualType == expectedType;
-#if DEBUG
-						System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Type match: expected={expectedType.Name}, actual={actualType.Name}, matches={typeMatches}");
-#endif
-						return typeMatches;
-					}
-
-				case LiteralParameterNode literalParam:
-					// expose 100 total; → match by literal value.
-					bool valueMatches = literalParam.CompareLiteralsUsingInterpreter(aliasValue);
-#if DEBUG
-					System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Literal match: expected={literalParam.Value}, actual={aliasValue}, matches={valueMatches}");
-#endif
-					return valueMatches;
-
-				case VariableParameterNode variableParam:
-					// expose $x total; → capture without type validation (Step 13).
-					return CaptureExposeValue(pair.Alias, variableParam.VariableName, null, capturedVariables);
-
-				default:
-#if DEBUG
-					System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Unknown parameter type: {pair.Expression.GetType().Name}");
-#endif
-					return false;
-			}
-		}
-
-		// Step 13: capture expose values into a $variable.
-		private bool CaptureExposeValue(string alias, string variableName, Type expectedType, MatchParameters capturedVariables)
-		{
-#if DEBUG
-			System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Capturing expose alias '{alias}' into variable '{variableName}'");
-#endif
-
-			// Extract ALL alias values (flattening nested arrays).
-			var values = ExtractAllAliasValues(exposeDataJson, alias);
-			if (values == null || values.Count == 0)
-			{
-#if DEBUG
-				System.Diagnostics.Debug.WriteLine($"[PatternMatcher] No values found for alias '{alias}'");
-#endif
-				return false;
-			}
-
-#if DEBUG
-			System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Found {values.Count} value(s) for alias '{alias}'");
-#endif
-
-			// Decide the value to capture: a single one or an array.
-			object capturedValue;
-			Type capturedType;
-
-			if (values.Count == 1)
-			{
-				// A single value: capture as a simple type.
-				capturedValue = values[0];
-				capturedType = capturedValue.GetType();
-#if DEBUG
-				System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Single value: {capturedValue} (type={capturedType.Name})");
-#endif
-			}
-			else
-			{
-				// Multiple values: build an array and flatten.
-				// Infer the type from the first value.
-				Type elementType = values[0].GetType();
-#if DEBUG
-				System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Multiple values, creating array of {elementType.Name}");
-#endif
-
-				// Build an array of the inferred type.
-				Array array = Array.CreateInstance(elementType, values.Count);
-				for (int i = 0; i < values.Count; i++)
-				{
-					array.SetValue(values[i], i);
-				}
-
-				capturedValue = array;
-				capturedType = array.GetType();
-#if DEBUG
-				System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Created array: {capturedType.Name} with {values.Count} elements");
-#endif
-			}
-
-			// Validate the type if one was specified.
-			if (expectedType != null)
-			{
-				bool typeMatches = expectedType.IsAssignableFrom(capturedType) ||
-								   capturedType == expectedType ||
-								   (expectedType.IsArray && capturedType.IsArray &&
-									expectedType.GetElementType().IsAssignableFrom(capturedType.GetElementType()));
-
-				if (!typeMatches)
-				{
-#if DEBUG
-					System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Type mismatch: expected={expectedType.Name}, actual={capturedType.Name}");
-#endif
-					return false;
-				}
-
-#if DEBUG
-				System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Type validation passed: {expectedType.Name}");
-#endif
-			}
-
-			// Capture into Parameters (strip the leading '$' if present).
-			string paramName = variableName.StartsWith("$") ? variableName.Substring(1) : variableName;
-			capturedVariables[paramName, capturedType] = capturedValue;
-#if DEBUG
-			System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Captured as parameter: {paramName} = {capturedValue}");
-#endif
-
-			return true;
-		}
-
-		// Helper: search for an alias inside the expose JSON.
-		// Supports simple JSON: {"total": 100}
-		// Supports JSON produced by 'for': {"items": [{"subtotal": 10}, {"subtotal": 20}]}
-		// Returns the first value found (may be nested inside 'for' arrays).
-		private object FindAliasInExposeJson(string json, string alias)
-		{
-			if (string.IsNullOrEmpty(json)) return null;
-			if (string.IsNullOrEmpty(alias)) return null;
-
-			try
-			{
-				// Parse the JSON.
-				var jsonDoc = System.Text.Json.JsonDocument.Parse(json);
-				var root = jsonDoc.RootElement;
-
-				// Search recursively for the alias.
-				return FindAliasRecursive(root, alias);
-			}
-			catch (Exception ex)
-			{
-#if DEBUG
-				System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Error parsing ExposeData JSON: {ex.Message}");
-#endif
-				return null;
-			}
-		}
-
-		// Recursive helper to search for an alias in JSON.
-		private object FindAliasRecursive(System.Text.Json.JsonElement element, string alias)
-		{
-			switch (element.ValueKind)
-			{
-				case System.Text.Json.JsonValueKind.Object:
-					// Search the property directly.
-					if (element.TryGetProperty(alias, out var property))
-					{
-						return JsonElementToObject(property);
-					}
-
-					// If not found, search recursively in all properties.
-					foreach (var prop in element.EnumerateObject())
-					{
-						var result = FindAliasRecursive(prop.Value, alias);
-						if (result != null) return result;
-					}
-					break;
-
-				case System.Text.Json.JsonValueKind.Array:
-					// Search each array element.
-					foreach (var item in element.EnumerateArray())
-					{
-						var result = FindAliasRecursive(item, alias);
-						if (result != null) return result;
-					}
-					break;
-			}
-
-			return null;
-		}
-
-		// Helper: convert a JsonElement to a CLR value.
-		private object JsonElementToObject(System.Text.Json.JsonElement element)
-		{
-			switch (element.ValueKind)
-			{
-				case System.Text.Json.JsonValueKind.String:
-					return element.GetString();
-
-				case System.Text.Json.JsonValueKind.Number:
-					if (element.TryGetInt32(out int intValue))
-						return intValue;
-					if (element.TryGetInt64(out long longValue))
-						return (int)longValue; // Convert to int.
-					if (element.TryGetDecimal(out decimal decimalValue))
-						return decimalValue;
-					if (element.TryGetDouble(out double doubleValue))
-						return doubleValue;
-					return element.GetRawText();
-
-				case System.Text.Json.JsonValueKind.True:
-					return true;
-
-				case System.Text.Json.JsonValueKind.False:
-					return false;
-
-				case System.Text.Json.JsonValueKind.Null:
-					return null;
-
-				default:
-					return element.GetRawText();
-			}
-		}
-
-		// Step 13: extract ALL values of an alias from the JSON (flattening arrays).
-		private List<object> ExtractAllAliasValues(string json, string alias)
-		{
-			if (string.IsNullOrEmpty(json)) return null;
-			if (string.IsNullOrEmpty(alias)) return null;
-
-			try
-			{
-				var jsonDoc = System.Text.Json.JsonDocument.Parse(json);
-				var root = jsonDoc.RootElement;
-				var values = new List<object>();
-				ExtractAllAliasValuesRecursive(root, alias, values);
-				return values.Count > 0 ? values : null;
-			}
-			catch (Exception ex)
-			{
-#if DEBUG
-				System.Diagnostics.Debug.WriteLine($"[PatternMatcher] Error extracting alias values: {ex.Message}");
-#endif
-				return null;
-			}
-		}
-
-		// Recursive helper to extract ALL values of an alias.
-		private void ExtractAllAliasValuesRecursive(System.Text.Json.JsonElement element, string alias, List<object> values)
-		{
-			switch (element.ValueKind)
-			{
-				case System.Text.Json.JsonValueKind.Object:
-					// Search the property directly.
-					if (element.TryGetProperty(alias, out var property))
-					{
-						var value = JsonElementToObject(property);
-						if (value != null)
-						{
-							values.Add(value);
-						}
-					}
-
-					// Keep searching in all the value's properties.
-					foreach (var prop in element.EnumerateObject())
-					{
-						if (!string.Equals(prop.Name, alias, StringComparison.Ordinal))
-						{
-							ExtractAllAliasValuesRecursive(prop.Value, alias, values);
-						}
-					}
-					break;
-
-				case System.Text.Json.JsonValueKind.Array:
-					// Recurse into each array element.
-					foreach (var item in element.EnumerateArray())
-					{
-						ExtractAllAliasValuesRecursive(item, alias, values);
-					}
-					break;
-
-				default:
-					// Primitive types: nothing more to search.
-					break;
-			}
 		}
 	}
 

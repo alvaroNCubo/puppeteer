@@ -2,6 +2,7 @@ using Puppeteer.EventSourcing.DB;
 using Puppeteer.EventSourcing.Interpreter.Libraries;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 
 namespace Puppeteer.EventSourcing.Follower
@@ -79,9 +80,11 @@ namespace Puppeteer.EventSourcing.Follower
 
 		internal bool IsFinalSeek => isFinalSeek;
 
-		private static readonly HashSet<string> ReservedSystemSymbols = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+		// System symbols a Where never reads from an entry's arguments: '@OccurredAt' is the
+		// event time the matcher injects, and the others are rejected by the DSL as out of scope.
+		internal static readonly HashSet<string> ReservedSystemSymbols = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 		{
-			"Now", "User", "Ip", "EntryId"
+			"OccurredAt", "Now", "User", "Ip", "EntryId"
 		};
 
 		public ReactionEngine Where(string expression)
@@ -128,6 +131,100 @@ namespace Puppeteer.EventSourcing.Follower
 		{
 			get => seekScopedRefs;
 			set => seekScopedRefs = value;
+		}
+
+		// Entry arguments: '@name' in this Seek's Where reads the matched entry's own journaled
+		// invocation argument 'name' (its frozen value, never re-evaluated), even when no
+		// OnMatch pattern captures it. Classified once per Execute by Reaction.CompileWhereExpressions:
+		//   EntryArgumentNames         the '@name' references of THIS Seek's Where that are not a
+		//                              capture of the trajectory nor a reserved system symbol;
+		//   RetainedEntryArgumentNames the names a LATER Seek's Where reads from this Seek through
+		//                              'ThisSeek.@name', so the node keeps its entry's arguments;
+		//   RequiredEntryArguments     the union of both: an entry whose Action does not declare
+		//                              every one of them is not admitted by this Seek.
+		private List<string> entryArgumentNames;
+		private HashSet<string> retainedEntryArgumentNames;
+		private List<string> requiredEntryArguments;
+
+		// The names this Seek's Where uses WITHOUT '@' (bare): they keep their meaning, and are
+		// kept only to explain a Where that fails because one of them was meant as '@name'.
+		private List<string> bareWhereNames;
+		internal List<string> BareWhereNames => bareWhereNames;
+
+		internal void SetBareWhereNames(List<string> names)
+		{
+			ArgumentNullException.ThrowIfNull(names);
+			bareWhereNames = names.Count > 0 ? names : null;
+		}
+
+		internal List<string> EntryArgumentNames => entryArgumentNames;
+		internal bool RetainsEntryArguments => keepsEntryArguments || (retainedEntryArgumentNames != null && retainedEntryArgumentNames.Count > 0);
+
+		// The closing Seek of a Reaction whose action has a body keeps its entry's arguments on
+		// the node even when the body reads none, so a body that fails can name what that entry
+		// declares. Keeping them admits and refuses nothing.
+		private bool keepsEntryArguments;
+
+		internal void KeepEntryArguments()
+		{
+			keepsEntryArguments = true;
+		}
+		internal List<string> RequiredEntryArguments => requiredEntryArguments;
+
+		internal void ResetEntryArguments()
+		{
+			entryArgumentNames = null;
+			retainedEntryArgumentNames = null;
+			requiredEntryArguments = null;
+			bareWhereNames = null;
+			keepsEntryArguments = false;
+		}
+
+		internal void SetEntryArgumentNames(List<string> names)
+		{
+			ArgumentNullException.ThrowIfNull(names);
+			entryArgumentNames = names.Count > 0 ? names : null;
+		}
+
+		internal void RetainEntryArgument(string name)
+		{
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(name);
+			retainedEntryArgumentNames ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			retainedEntryArgumentNames.Add(name);
+		}
+
+		internal void SealRequiredEntryArguments()
+		{
+			var required = new List<string>();
+			if (entryArgumentNames != null)
+			{
+				foreach (var name in entryArgumentNames)
+				{
+					if (!required.Contains(name, StringComparer.OrdinalIgnoreCase)) required.Add(name);
+				}
+			}
+			if (retainedEntryArgumentNames != null)
+			{
+				foreach (var name in retainedEntryArgumentNames)
+				{
+					if (!required.Contains(name, StringComparer.OrdinalIgnoreCase)) required.Add(name);
+				}
+			}
+			requiredEntryArguments = required.Count > 0 ? required : null;
+		}
+
+		// True when an Action with these declared parameter names can feed every entry argument
+		// this Seek reads. Value-blind and invariant per ActionId, so the router folds it into
+		// the Seek mask.
+		internal bool DeclaresRequiredEntryArguments(ISet<string> declaredNames)
+		{
+			if (requiredEntryArguments == null) return true;
+			if (declaredNames == null) return false;
+			foreach (var name in requiredEntryArguments)
+			{
+				if (!declaredNames.Contains(name)) return false;
+			}
+			return true;
 		}
 
 		internal Program CachedWhereProgram
@@ -187,6 +284,24 @@ namespace Puppeteer.EventSourcing.Follower
 			if (!this.isMany)
 				throw new LanguageException("AtLeast(n) requires .Many() previously on this Seek.");
 			this.atLeastCount = count;
+			this.reaction.ValidateExceptLastPlacement();
+			return this;
+		}
+
+		// Many().ExceptLast(): each bucket's members are all its entries but the latest one, in
+		// journal order, which stays as the bucket's last. Legal on the single Seek of a
+		// Reaction whose action is Metadata.Elide() (Reaction.ValidateExceptLastPlacement).
+		private bool exceptLast;
+		internal bool IsExceptLast => exceptLast;
+
+		public ReactionEngine ExceptLast()
+		{
+			if (!this.isMany)
+				throw new LanguageException("ExceptLast() requires .Many() previously on this Seek.");
+			if (this.exceptLast)
+				throw new LanguageException("ExceptLast() can be set only once per Seek.");
+			this.exceptLast = true;
+			this.reaction.ValidateExceptLastPlacement();
 			return this;
 		}
 
@@ -255,10 +370,13 @@ namespace Puppeteer.EventSourcing.Follower
 		}
 
 		// K.2: exact-family quantifiers. None ~ Exactly(0), One ~ Exactly(1).
-		// They fire when the window closes with count == expected (lazy success), or
-		// eager-fail if the count exceeds expected before the close. They require
-		// .Within(...) — without a window there is no closing point in an open journal.
-		// Exclusive with Many (a single quantifier per Seek).
+		// They fire when the count settles at == expected (lazy success), or eager-fail
+		// if it exceeds expected first. Only an ABSENCE needs a closing boundary, and
+		// only when nothing else supplies one: see ValidateExactRequiresWithin in
+		// Reaction.cs for the rule this enforces — One()/Exactly(n>=1) never need
+		// .Within (the n-th occurrence closes the count on arrival), a non-final
+		// None()/Exactly(0) is bounded by the next seek, and only a FINAL one requires
+		// .Within. Exclusive with Many (a single quantifier per Seek).
 		private int? exactCount;
 		internal int? ExactCount => exactCount;
 		internal bool IsExact => exactCount.HasValue;
@@ -297,6 +415,7 @@ namespace Puppeteer.EventSourcing.Follower
 
 			Pattern p = new Pattern(this, pattern);
 			patterns.Add(p);
+			this.reaction.RefreshCrossSeekNames();
 
 			return this;
 		}

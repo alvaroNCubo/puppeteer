@@ -9,6 +9,8 @@ namespace Puppeteer.EventSourcing.Follower
 	internal class Pattern
 	{
 		private readonly string patternText;
+
+		internal string Text => patternText;
 		private readonly ActorHandler actorHandler;
 		// B.2: kept as a direct field so the per-Reaction match cache can be
 		// consulted from Match() without walking back through ReactionEngine.
@@ -66,7 +68,7 @@ namespace Puppeteer.EventSourcing.Follower
 			return quickTest.Execute(actionBodyText);
 		}
 
-		internal bool Match(string script, DateTime eventTimestamp, Parameters parameters, SymbolTable symbolTable, Program cachedProgram = null, bool cachedProgramIsCanonical = false, string exposeDataJson = null)
+		internal bool Match(string script, DateTime eventTimestamp, Parameters parameters, SymbolTable symbolTable, Program cachedProgram = null, bool cachedProgramIsCanonical = false)
 		{
 			ArgumentNullException.ThrowIfNull(script);
 			ArgumentNullException.ThrowIfNull(parameters);
@@ -141,6 +143,8 @@ namespace Puppeteer.EventSourcing.Follower
 						// If the script does not parse correctly, there is no match.
 #if DEBUG
 						System.Diagnostics.Debug.WriteLine($"[Pattern.Match] Parse/SolveReferences FAILED: {ex.Message}");
+#else
+						_ = ex;
 #endif
 						parametersForTyping.PurgeUserParameters();
 						parametersPool.Return(parametersForTyping);
@@ -172,7 +176,7 @@ namespace Puppeteer.EventSourcing.Follower
 			{
 				string initialVarsSignature = MatchCacheKey.SignatureOf(parameters);
 				string programParametersSignature = MatchCacheKey.SignatureOf(scriptAst.Parameters);
-				cacheKey = new MatchCacheKey(this, scriptAst, initialVarsSignature, programParametersSignature, exposeDataJson);
+				cacheKey = new MatchCacheKey(this, scriptAst, initialVarsSignature, programParametersSignature);
 
 				if (cache.TryGet(cacheKey, out cachedEntry))
 				{
@@ -201,7 +205,7 @@ namespace Puppeteer.EventSourcing.Follower
 			{
 				PatternMatcher matcher = scriptAst.CreatePatternMatcher(parametersPool);
 				matcher.SetScriptText(script);
-				matchResult = matcher.Match(patternAst, parameters, exposeDataJson);
+				matchResult = matcher.Match(patternAst, parameters);
 			}
 			catch (LanguageException ex)
 			{
@@ -217,6 +221,7 @@ namespace Puppeteer.EventSourcing.Follower
 						parametersForTyping.PurgeUserParameters();
 						parametersPool.Return(parametersForTyping);
 					}
+					ReactionDefinitionFault.Mark(ex);
 					throw;
 				}
 
@@ -284,7 +289,7 @@ namespace Puppeteer.EventSourcing.Follower
 			System.Diagnostics.Debug.WriteLine($"[Pattern.Match] PatternMatcher DID NOT MATCH");
 #endif
 			// B.2: negative caching — record the no-match outcome so subsequent
-			// identical (Pattern, Program, initialVars, programParams, expose)
+			// identical (Pattern, Program, initialVars, programParams)
 			// tuples short-circuit. ScriptEvents skip this step (cacheable=false).
 			if (cacheable)
 			{
@@ -357,10 +362,6 @@ namespace Puppeteer.EventSourcing.Follower
 						ExtractSubstrings(pattern, substrings);
 					}
 					break;
-				case ExposeNode exposeNode:
-					// expose expression alias; → search for "expose".
-					substrings.Add("expose");
-					break;
 
 				case GuardedExpressionNode guarded:
 					// Extract substrings from the inner expression (not the guard).
@@ -396,6 +397,93 @@ namespace Puppeteer.EventSourcing.Follower
 		// identifier and a 'name:Type' match read no value and contribute nothing.
 		// Consumed at definition time so a ForEach can prove its source collection was
 		// captured by a prior Seek before the Reaction ever replays an event.
+		// The free identifiers of this pattern: names that bind a name of the matched script
+		// (not a value), written without '$' and other than '_'. They are what a Reaction
+		// correlates across Seeks.
+		internal void CollectFreeIdentifierNames(ISet<string> names)
+		{
+			ArgumentNullException.ThrowIfNull(names);
+
+			foreach (var expression in patternAst.Expressions)
+			{
+				CollectFreeIdentifierNamesFromExpression(expression, names);
+			}
+		}
+
+		internal void SetMemoryOnlyNames(IReadOnlySet<string> names)
+		{
+			ArgumentNullException.ThrowIfNull(names);
+			patternAst.MemoryOnlyNames = names;
+		}
+
+		private static void AddFreeIdentifierName(string name, ISet<string> names)
+		{
+			if (string.IsNullOrEmpty(name)) return;
+			int typeSeparator = name.IndexOf(':');
+			if (typeSeparator >= 0) name = name.Substring(0, typeSeparator);
+			if (name.Length == 0 || name == "_" || name.StartsWith("$")) return;
+			names.Add(name);
+		}
+
+		private static void CollectFreeIdentifierNamesFromExpression(ExpressionNode expression, ISet<string> names)
+		{
+			switch (expression)
+			{
+				case InstanceAccessNode instanceAccess:
+					AddFreeIdentifierName(instanceAccess.InstanceName, names);
+					CollectFreeIdentifierNamesFromMemberAccess(instanceAccess.MemberAccess, names);
+					break;
+				case TypeAccessNode typeAccess:
+					CollectFreeIdentifierNamesFromMemberAccess(typeAccess.MemberAccess, names);
+					break;
+				case ConstructorCallNode constructor:
+					foreach (var parameter in constructor.Parameters)
+						CollectFreeIdentifierNamesFromParameter(parameter, names);
+					break;
+				case AssignmentNode assignment:
+					AddFreeIdentifierName(assignment.VariableName, names);
+					CollectFreeIdentifierNamesFromExpression(assignment.Value, names);
+					break;
+				case PartialPatternNode partial:
+					foreach (var pattern in partial.Patterns)
+						CollectFreeIdentifierNamesFromExpression(pattern, names);
+					break;
+				case GuardedExpressionNode guarded:
+					CollectFreeIdentifierNamesFromExpression(guarded.InnerExpression, names);
+					break;
+				case AlternativeExpressionNode alternative:
+					foreach (var branch in alternative.Branches)
+						CollectFreeIdentifierNamesFromExpression(branch.Expression, names);
+					break;
+			}
+		}
+
+		private static void CollectFreeIdentifierNamesFromMemberAccess(MemberAccessNode memberAccess, ISet<string> names)
+		{
+			while (memberAccess != null)
+			{
+				if (memberAccess.Parameters != null)
+				{
+					foreach (var parameter in memberAccess.Parameters)
+						CollectFreeIdentifierNamesFromParameter(parameter, names);
+				}
+				memberAccess = memberAccess.NextAccess;
+			}
+		}
+
+		private static void CollectFreeIdentifierNamesFromParameter(ParameterNode parameter, ISet<string> names)
+		{
+			switch (parameter)
+			{
+				case TypedParameterNode typed:
+					AddFreeIdentifierName(typed.ParameterName, names);
+					break;
+				case NestedCallParameterNode nested:
+					CollectFreeIdentifierNamesFromExpression(nested.Call, names);
+					break;
+			}
+		}
+
 		internal void CollectCaptureNames(ISet<string> names)
 		{
 			ArgumentNullException.ThrowIfNull(names);
@@ -446,20 +534,23 @@ namespace Puppeteer.EventSourcing.Follower
 						CollectCaptureNamesFromExpression(branch.Expression, names);
 					break;
 
-				case ExposeNode expose:
-					foreach (var pair in expose.Pairs)
-						CollectCaptureNamesFromParameter(pair.Expression, names);
-					break;
-
 				case TellPatternNode tell:
+					CollectCaptureNamesFromParameter(tell.MessageName, names);
+					CollectCaptureNamesFromParameter(tell.Addressee, names);
 					foreach (var parameter in tell.WithParameters)
 						CollectCaptureNamesFromParameter(parameter, names);
 					CollectCaptureNamesFromParameter(tell.AddresseeInstanceParameter, names);
 					CollectCaptureNamesFromParameter(tell.OnceParameter, names);
 					break;
 
-				case TellAckPatternNode ack:
+				case UndeliveredPatternNode unacknowledged:
+					CollectCaptureNamesFromParameter(unacknowledged.EnvelopeIdParameter, names);
+					CollectCaptureNamesFromParameter(unacknowledged.Addressee, names);
+					break;
+
+				case DeliveredPatternNode ack:
 					CollectCaptureNamesFromParameter(ack.AckIdParameter, names);
+					CollectCaptureNamesFromParameter(ack.FromAddressee, names);
 					CollectCaptureNamesFromParameter(ack.FromAddresseeInstanceParameter, names);
 					break;
 			}
@@ -558,13 +649,6 @@ namespace Puppeteer.EventSourcing.Follower
 					foreach (var pattern in partialPattern.Patterns)
 					{
 						ValidateTypesInExpression(pattern);
-					}
-					break;
-				case ExposeNode exposeNode:
-					// Validate the type in every expose expression (if it's a TypedParameterNode).
-					foreach (var pair in exposeNode.Pairs)
-					{
-						ValidateTypesInParameter(pair.Expression);
 					}
 					break;
 
@@ -703,13 +787,6 @@ namespace Puppeteer.EventSourcing.Follower
 					foreach (var pattern in partialPattern.Patterns)
 					{
 						ResolveTypesInExpression(pattern);
-					}
-					break;
-				case ExposeNode exposeNode:
-					// Resolve the type in every expose expression (if it's a TypedParameterNode).
-					foreach (var pair in exposeNode.Pairs)
-					{
-						ResolveTypesInParameter(pair.Expression);
 					}
 					break;
 
@@ -882,7 +959,7 @@ namespace Puppeteer.EventSourcing.Follower
 					}
 					break;
 
-				// ExposeNode, tell/ack pattern nodes, wildcard and literal expressions
+				// Tell/ack pattern nodes, wildcard and literal expressions
 				// carry no receiver-typed callable to validate statically.
 			}
 		}

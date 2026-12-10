@@ -133,8 +133,16 @@ namespace Puppeteer.EventSourcing.Follower
 			}
 			else if (node.Engine != null && node.Engine.IsExact)
 			{
-				// K.2: Exact with zero accumulated (e.g. None that closed vacuously)
-				// contributes no EntryId to the chain.
+				// K.2: Exact with zero accumulated. A never-matched placeholder (a None that closed
+				// vacuously, an unfired eager child) has EntryId 0 and contributes nothing. A
+				// DIRECTLY-matched exact node — an exact quantifier on the OPENING seek is created by
+				// the regular root path, with its own EntryId and no accumulation — IS the match and
+				// belongs to the chain. Mirrors MatchTree.CollectEventIdsFromChain: a single-seek
+				// One() commits through this collector, and skipping the root left the chain empty.
+				if (node.EntryId != 0)
+				{
+					eventIds.Add(node.EntryId);
+				}
 			}
 			else
 			{

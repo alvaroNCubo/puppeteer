@@ -40,17 +40,17 @@ namespace Puppeteer.EventSourcing.Playbill
 			{
 				store = new PlaybillStoreInMemory(actorName, logger);
 			}
-			else if (dbType == DatabaseType.MySQL)
-			{
-				store = new PlaybillStoreMySQL(actorName, backendConnectionString, logger);
-			}
-			else if (dbType == DatabaseType.SQLServer)
-			{
-				store = new PlaybillStoreSQLServer(actorName, backendConnectionString, logger);
-			}
 			else if (dbType == DatabaseType.FileSystem)
 			{
 				store = new PlaybillStoreFileSystem(actorName, backendConnectionString, logger);
+			}
+			else if (dbType == DatabaseType.MySQL || dbType == DatabaseType.SQLServer)
+			{
+				// Same provider that supplies the Diary's backend: the Playbill lives
+				// in the same database, reached through the same connection string.
+				store = StorageProviderRegistry
+					.Require(dbType)
+					.CreatePlaybillStore(actorName, backendConnectionString, logger);
 			}
 			else
 			{
@@ -65,8 +65,7 @@ namespace Puppeteer.EventSourcing.Playbill
 		{
 			if (string.IsNullOrWhiteSpace(connectionString)) return connectionString;
 
-			(string backendConnectionString, _) = StorageConnectionString.Extract(connectionString);
-			return backendConnectionString;
+			return StorageConnectionString.Extract(connectionString).SanitizedConnectionString;
 		}
 
 		// === Replication hooks (Phase 5) — proxy of the store's callbacks ===
@@ -101,8 +100,39 @@ namespace Puppeteer.EventSourcing.Playbill
 			store.WriteRecord(entryId, schemaName, serializedParameters);
 		}
 
+		// Schema names the engine owns. A Playbill holds the Performance's own
+		// operational evidence, and the engine keeps its evidence in the same place
+		// rather than in a parallel store; the names it uses are therefore off limits
+		// to an author, and taking one must fail loudly at declaration time rather
+		// than silently interleave two kinds of record under one name.
+		internal const string MisfireSchemaName = "Misfire";
+
+		internal static bool IsReservedSchemaName(string schemaName)
+		{
+			return string.Equals(schemaName, MisfireSchemaName, StringComparison.OrdinalIgnoreCase);
+		}
+
 		public void RegisterSchema(string schemaName, string declarations)
 		{
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(schemaName);
+
+			if (IsReservedSchemaName(schemaName))
+			{
+				throw new LanguageException(
+					$"Playbill schema name '{schemaName}' is reserved by the engine: it holds the runtime's verdict on verbs that " +
+					"were enacted and then failed, written by the engine itself and keyed by the same EntryId your records use. " +
+					"Choose another name for this schema.");
+			}
+
+			store.RegisterSchema(schemaName, declarations);
+		}
+
+		// The engine's own registration of a reserved schema, bypassing the guard that
+		// exists to keep authors out of it.
+		internal void RegisterReservedSchema(string schemaName, string declarations)
+		{
+			if (!IsReservedSchemaName(schemaName)) throw new LanguageException($"Playbill schema name '{schemaName}' is not a reserved name.");
+
 			store.RegisterSchema(schemaName, declarations);
 		}
 
@@ -126,6 +156,35 @@ namespace Puppeteer.EventSourcing.Playbill
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(schemaName);
 			ArgumentNullException.ThrowIfNull(values);
 
+			// The reserved schema is registered by the engine, so refusing its name at
+			// declaration time alone would still let an author write a record under it
+			// once the plane is on. A verdict is the runtime speaking about the actor and
+			// a replay reads it as such; an author's record there would be a verdict the
+			// runtime never gave.
+			if (IsReservedSchemaName(schemaName))
+			{
+				throw new LanguageException(
+					$"Playbill schema name '{schemaName}' is reserved by the engine: it holds the runtime's verdict on verbs that " +
+					"were enacted and then failed, and only the engine writes it. Write your records under a schema of your own.");
+			}
+
+			WriteRecordCore(entryId, schemaName, values);
+		}
+
+		// The engine's own write under a reserved schema, bypassing the guard that
+		// exists to keep authors out of it (mirror of RegisterReservedSchema).
+		internal void WriteReservedRecord(long entryId, string schemaName, Parameters values)
+		{
+			if (entryId <= 0) throw new LanguageException($"EntryId {entryId} must be greater than zero.");
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(schemaName);
+			ArgumentNullException.ThrowIfNull(values);
+			if (!IsReservedSchemaName(schemaName)) throw new LanguageException($"Playbill schema name '{schemaName}' is not a reserved name.");
+
+			WriteRecordCore(entryId, schemaName, values);
+		}
+
+		private void WriteRecordCore(long entryId, string schemaName, Parameters values)
+		{
 			// Optional fields that the dev did not explicitly set arrive with
 			// Parameter.Value == null. The shared serializer rejects null values,
 			// so coerce to type defaults here before serializing. This is the

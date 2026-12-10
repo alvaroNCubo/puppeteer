@@ -139,9 +139,13 @@ namespace Puppeteer.EventSourcing.Follower
 		// argument is reduced to a name-carrying placeholder.
 		internal bool IsDeclaredParameter { get; }
 
-		internal TypedValuePlaceholder(Type valueType, string variableName = null, bool isDeclaredParameter = false)
+		// True when the source identifier is a local of the script (a `var` or a loop variable).
+		internal bool IsLocal { get; }
+
+		internal TypedValuePlaceholder(Type valueType, string variableName = null, bool isDeclaredParameter = false, bool isLocal = false)
 		{
 			ArgumentNullException.ThrowIfNull(valueType);
+			IsLocal = isLocal;
 			ValueType = valueType;
 			VariableName = variableName;
 			IsDeclaredParameter = isDeclaredParameter;
@@ -177,17 +181,35 @@ namespace Puppeteer.EventSourcing.Follower
 		private List<ScriptAssignment> scriptAssignments = new List<ScriptAssignment>();
 
 		// Plan 7 of the Tell primitive roadmap: tell-shaped journal entries the
-		// matcher will compare against TellPatternNode / TellAckPatternNode.
+		// matcher will compare against TellPatternNode / DeliveredPatternNode.
 		// Saga tells are intentionally NOT registered — saga matchers come with
 		// Plan 8 of the roadmap.
 		private List<ScriptTellStatement> scriptTellStatements = new List<ScriptTellStatement>();
-		private List<ScriptTellAckStatement> scriptTellAckStatements = new List<ScriptTellAckStatement>();
+		private List<ScriptDeliveredStatement> scriptDeliveredStatements = new List<ScriptDeliveredStatement>();
+		private List<ScriptUndeliveredStatement> scriptUndeliveredStatements = new List<ScriptUndeliveredStatement>();
 
 		internal PatternListNode(List<ExpressionNode> expressions)
 		{
 			ArgumentNullException.ThrowIfNull(expressions);
 
 			Expressions = expressions;
+		}
+
+		// The free identifiers of this pattern that the Reaction also uses in another Seek.
+		// Another Seek matches another script, and only a slot of puppet memory is the same
+		// storage in two scripts, so these names bind only names of puppet memory: a local of
+		// one script never correlates with a name of another script. Set by the Reaction as
+		// its Seeks are declared.
+		private IReadOnlySet<string> memoryOnlyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+		internal IReadOnlySet<string> MemoryOnlyNames
+		{
+			get => memoryOnlyNames;
+			set
+			{
+				ArgumentNullException.ThrowIfNull(value);
+				memoryOnlyNames = value;
+			}
 		}
 
 		// Convenience methods used by Program to populate script information.
@@ -213,12 +235,12 @@ namespace Puppeteer.EventSourcing.Follower
 
 			scriptIdentifiers.Add(new ScriptParameterIdentifier(name, resolvedType, position, parameterRef));
 		}
-		internal void RegisterMemberAccess(string targetName, string memberName, MemberInfo member, int position, Type receiverType = null)
+		internal void RegisterMemberAccess(string targetName, string memberName, MemberInfo member, int position, Type receiverType = null, bool targetIsLocal = false)
 		{
 			ArgumentNullException.ThrowIfNull(memberName);
 			ArgumentNullException.ThrowIfNull(member);
 
-			scriptMemberAccesses.Add(new ScriptMemberAccess(targetName, memberName, member, position, receiverType));
+			scriptMemberAccesses.Add(new ScriptMemberAccess(targetName, memberName, member, position, receiverType, targetIsLocal));
 		}
 		internal void RegisterChainedAccess(List<MemberInfo> chain, int position)
 		{
@@ -234,18 +256,18 @@ namespace Puppeteer.EventSourcing.Follower
 
 			scriptConstructorCalls.Add(new ScriptConstructorCall(type, arguments, constructor, argumentValues ?? new List<object>(), position));
 		}
-		internal void RegisterMethodCall(MethodInfo method, object target, List<object> arguments, int position, string targetName = null, Type receiverType = null)
+		internal void RegisterMethodCall(MethodInfo method, object target, List<object> arguments, int position, string targetName = null, Type receiverType = null, bool targetIsLocal = false)
 		{
 			ArgumentNullException.ThrowIfNull(method);
 
-			scriptMethodCalls.Add(new ScriptMethodCall(method, target, arguments ?? new List<object>(), position, targetName, receiverType));
+			scriptMethodCalls.Add(new ScriptMethodCall(method, target, arguments ?? new List<object>(), position, targetName, receiverType, targetIsLocal));
 		}
-		internal void RegisterAssignment(string targetName, Type targetType, object value, int position)
+		internal void RegisterAssignment(string targetName, Type targetType, object value, int position, bool targetIsLocal = false, bool isKeepDeclaration = false)
 		{
 			ArgumentNullException.ThrowIfNull(targetName);
 			ArgumentNullException.ThrowIfNull(targetType);
 
-			scriptAssignments.Add(new ScriptAssignment(targetName, targetType, value, position));
+			scriptAssignments.Add(new ScriptAssignment(targetName, targetType, value, position, targetIsLocal, isKeepDeclaration));
 		}
 
 		// Register an outbound tell sentence from the script's parsed AST so the
@@ -260,12 +282,20 @@ namespace Puppeteer.EventSourcing.Follower
 			scriptTellStatements.Add(new ScriptTellStatement(messageName, addressee, addresseeInstanceValue, withValues, envelopeId, position));
 		}
 
-		internal void RegisterTellAckStatement(string ackId, string fromAddressee, object fromAddresseeInstanceValue, int position)
+		internal void RegisterDeliveredStatement(string ackId, string fromAddressee, object fromAddresseeInstanceValue, int position)
 		{
 			ArgumentException.ThrowIfNullOrWhiteSpace(ackId);
 			ArgumentException.ThrowIfNullOrWhiteSpace(fromAddressee);
 
-			scriptTellAckStatements.Add(new ScriptTellAckStatement(ackId, fromAddressee, fromAddresseeInstanceValue, position));
+			scriptDeliveredStatements.Add(new ScriptDeliveredStatement(ackId, fromAddressee, fromAddresseeInstanceValue, position));
+		}
+
+		internal void RegisterUndeliveredStatement(string envelopeId, string addressee, int position)
+		{
+			ArgumentException.ThrowIfNullOrWhiteSpace(envelopeId);
+			ArgumentException.ThrowIfNullOrWhiteSpace(addressee);
+
+			scriptUndeliveredStatements.Add(new ScriptUndeliveredStatement(envelopeId, addressee, position));
 		}
 
 		// Accessors for the matching.
@@ -277,7 +307,8 @@ namespace Puppeteer.EventSourcing.Follower
 		internal IReadOnlyList<ScriptMethodCall> ScriptMethodCalls => scriptMethodCalls;
 		internal IReadOnlyList<ScriptAssignment> ScriptAssignments => scriptAssignments;
 		internal IReadOnlyList<ScriptTellStatement> ScriptTellStatements => scriptTellStatements;
-		internal IReadOnlyList<ScriptTellAckStatement> ScriptTellAckStatements => scriptTellAckStatements;
+		internal IReadOnlyList<ScriptDeliveredStatement> ScriptDeliveredStatements => scriptDeliveredStatements;
+		internal IReadOnlyList<ScriptUndeliveredStatement> ScriptUndeliveredStatements => scriptUndeliveredStatements;
 		internal void ClearScriptInfo()
 		{
 			scriptLiterals.Clear();
@@ -288,7 +319,8 @@ namespace Puppeteer.EventSourcing.Follower
 			scriptMethodCalls.Clear();
 			scriptAssignments.Clear();
 			scriptTellStatements.Clear();
-			scriptTellAckStatements.Clear();
+			scriptDeliveredStatements.Clear();
+			scriptUndeliveredStatements.Clear();
 		}
 	}
 
@@ -347,8 +379,12 @@ namespace Puppeteer.EventSourcing.Follower
 		// unnamed chained expression whose type was not resolved.
 		internal Type ReceiverType { get; }
 
-		internal ScriptMemberAccess(string targetName, string memberName, MemberInfo member, int position, Type receiverType = null)
+		// True when the receiver is a local of the script (a `var` or a loop variable).
+		internal bool TargetIsLocal { get; }
+
+		internal ScriptMemberAccess(string targetName, string memberName, MemberInfo member, int position, Type receiverType = null, bool targetIsLocal = false)
 		{
+			TargetIsLocal = targetIsLocal;
 			TargetName = targetName;
 			MemberName = memberName;
 			Member = member;
@@ -405,8 +441,12 @@ namespace Puppeteer.EventSourcing.Follower
 		// unnamed chained expression whose type was not resolved.
 		internal Type ReceiverType { get; }
 
-		internal ScriptMethodCall(MethodInfo method, object target, List<object> arguments, int position, string targetName = null, Type receiverType = null)
+		// True when the receiver is a local of the script (a `var` or a loop variable).
+		internal bool TargetIsLocal { get; }
+
+		internal ScriptMethodCall(MethodInfo method, object target, List<object> arguments, int position, string targetName = null, Type receiverType = null, bool targetIsLocal = false)
 		{
+			TargetIsLocal = targetIsLocal;
 			Method = method;
 			Target = target;
 			Arguments = arguments;
@@ -440,15 +480,33 @@ namespace Puppeteer.EventSourcing.Follower
 	}
 
 	// An ack sentence captured from the script's parsed AST, ready for comparison
-	// against a TellAckPatternNode.
-	internal class ScriptTellAckStatement
+	// against a DeliveredPatternNode.
+	// The script-side record of a non-delivery verdict, collected during
+	// PreparePatternMatching so a Reaction can observe that an utterance did not
+	// arrive. The origin writes this in its OWN journal, about its own experience:
+	// the hearer is never in a position to say it.
+	internal class ScriptUndeliveredStatement
+	{
+		internal string EnvelopeId { get; }
+		internal string Addressee { get; }
+		internal int Position { get; }
+
+		internal ScriptUndeliveredStatement(string envelopeId, string addressee, int position)
+		{
+			EnvelopeId = envelopeId;
+			Addressee = addressee;
+			Position = position;
+		}
+	}
+
+	internal class ScriptDeliveredStatement
 	{
 		internal string AckId { get; }
 		internal string FromAddressee { get; }
 		internal object FromAddresseeInstanceValue { get; }
 		internal int Position { get; }
 
-		internal ScriptTellAckStatement(string ackId, string fromAddressee, object fromAddresseeInstanceValue, int position)
+		internal ScriptDeliveredStatement(string ackId, string fromAddressee, object fromAddresseeInstanceValue, int position)
 		{
 			AckId = ackId;
 			FromAddressee = fromAddressee;
@@ -464,10 +522,19 @@ namespace Puppeteer.EventSourcing.Follower
 		internal object Value { get; }
 		internal int Position { get; }
 
-		internal ScriptAssignment(string targetName, Type targetType, object value, int position)
+		// True when the assignment writes a local of the script (a `var` or a loop variable).
+		internal bool TargetIsLocal { get; }
+		// True when the assignment is the `keep` that declares a slot of puppet memory.
+		internal bool IsKeepDeclaration { get; }
+
+		internal ScriptAssignment(string targetName, Type targetType, object value, int position, bool targetIsLocal = false, bool isKeepDeclaration = false)
 		{
 			ArgumentNullException.ThrowIfNull(targetName);
 			ArgumentNullException.ThrowIfNull(targetType);
+			if (targetIsLocal && isKeepDeclaration) throw new ArgumentException("A keep declaration writes puppet memory, not a local.", nameof(isKeepDeclaration));
+
+			TargetIsLocal = targetIsLocal;
+			IsKeepDeclaration = isKeepDeclaration;
 
 			TargetName = targetName;
 			TargetType = targetType;
@@ -533,14 +600,18 @@ namespace Puppeteer.EventSourcing.Follower
 	{
 		internal string VariableName { get; }
 		internal ExpressionNode Value { get; }
+		// `keep o = ...;` in a pattern matches only the `keep` that declares the slot, not the
+		// assignments that write it afterwards.
+		internal bool IsKeep { get; }
 
-		internal AssignmentNode(string variableName, ExpressionNode value)
+		internal AssignmentNode(string variableName, ExpressionNode value, bool isKeep = false)
 		{
 			ArgumentNullException.ThrowIfNull(variableName);
 			ArgumentNullException.ThrowIfNull(value);
 
 			VariableName = variableName;
 			Value = value;
+			IsKeep = isKeep;
 		}
 	}
 
@@ -806,47 +877,6 @@ namespace Puppeteer.EventSourcing.Follower
 		}
 	}
 
-	// One <expression> <alias> pair of an 'expose' pattern.
-	internal class ExposePairNode
-	{
-		internal ParameterNode Expression { get; }
-		internal string Alias { get; }
-
-		internal ExposePairNode(ParameterNode expression, string alias)
-		{
-			ArgumentNullException.ThrowIfNull(expression);
-			ArgumentNullException.ThrowIfNull(alias);
-
-			Expression = expression;
-			Alias = alias;
-		}
-	}
-
-	// Expose: expose expression alias [, expression alias]*;
-	// Represents a pattern that matches 'expose' statements in the script. The statement
-	// side of the grammar publishes a comma list of pairs in a single 'expose', so the
-	// pattern side carries the same list. Every pair is a conjunct: the node matches only
-	// when each alias it names is present in the entry's exposed data and each expression
-	// matches the value found there.
-	// Examples:
-	//   expose _:int total;      → match alias "total" with type int.
-	//   expose 100 total;        → match alias "total" with literal value 100.
-	//   expose _ total;          → match any value at alias "total".
-	//   expose $x total;         → capture the alias "total" value into $x (Step 13).
-	//   expose $x total, $y tax; → capture both aliases, both required.
-	internal class ExposeNode : ExpressionNode
-	{
-		internal IReadOnlyList<ExposePairNode> Pairs { get; }
-
-		internal ExposeNode(IReadOnlyList<ExposePairNode> pairs)
-		{
-			ArgumentNullException.ThrowIfNull(pairs);
-			if (pairs.Count == 0) throw new ArgumentException("An 'expose' pattern needs at least one expression/alias pair.", nameof(pairs));
-
-			Pairs = pairs;
-		}
-	}
-
 	// Pattern node for outbound tell statements in the journal. The DSL pattern
 	// syntax mirrors the assertive form:
 	//
@@ -854,19 +884,25 @@ namespace Puppeteer.EventSourcing.Follower
 	//
 	// where each <param> can be a wildcard (_), a variable bind ($name), a literal,
 	// or a typed variant.
+	// The message name and the addressee are NAMES, so a bare word in either position
+	// still means that word — the selectivity every pattern relies on. They are
+	// ParameterNodes rather than strings so the position ALSO accepts $var and _: a
+	// ThenSeek can then correlate the role it saw earlier instead of hardcoding one it
+	// must know at authoring time. `tell Owed to $destino` -> `delivered $id to
+	// $destino` is a correlation; `... from Loyalty` never was.
 	internal class TellPatternNode : ExpressionNode
 	{
-		internal string MessageName { get; }
+		internal ParameterNode MessageName { get; }
 		internal List<ParameterNode> WithParameters { get; }      // empty when the pattern omits `with`
-		internal string Addressee { get; }
+		internal ParameterNode Addressee { get; }
 		internal ParameterNode AddresseeInstanceParameter { get; } // null when the pattern omits (instance)
 		internal ParameterNode OnceParameter { get; }             // null when the pattern omits `once`
 
-		internal TellPatternNode(string messageName, List<ParameterNode> withParameters, string addressee, ParameterNode addresseeInstanceParameter, ParameterNode onceParameter)
+		internal TellPatternNode(ParameterNode messageName, List<ParameterNode> withParameters, ParameterNode addressee, ParameterNode addresseeInstanceParameter, ParameterNode onceParameter)
 		{
-			ArgumentException.ThrowIfNullOrWhiteSpace(messageName);
+			ArgumentNullException.ThrowIfNull(messageName);
 			ArgumentNullException.ThrowIfNull(withParameters);
-			ArgumentException.ThrowIfNullOrWhiteSpace(addressee);
+			ArgumentNullException.ThrowIfNull(addressee);
 
 			MessageName = messageName;
 			WithParameters = withParameters;
@@ -878,18 +914,35 @@ namespace Puppeteer.EventSourcing.Follower
 
 	// Pattern node for ack sentences in the journal. The DSL pattern syntax is:
 	//
-	//     tell ack <ackIdParam> [from <Addressee>[(<instanceParam>)]]
+	//     delivered <idParam> [to <Addressee>[(<instanceParam>)]]
 	//
 	// where <ackIdParam> is typically a variable bind ($tid) so the Seek that
 	// matched the originating tell can correlate against a ThenSeek. The `from`
 	// clause is optional in the pattern — if present it filters by addressee.
-	internal class TellAckPatternNode : ExpressionNode
+	// `undelivered <idParam> [to <Addressee>]` -- observing that an utterance
+	// did not arrive. It is the failure-side twin of the ack pattern, and the origin
+	// matching it is matching its own verdict about its own utterance.
+	internal class UndeliveredPatternNode : ExpressionNode
+	{
+		internal ParameterNode EnvelopeIdParameter { get; }
+		internal ParameterNode Addressee { get; }   // null when the pattern omits `by <Addressee>`
+
+		internal UndeliveredPatternNode(ParameterNode envelopeIdParameter, ParameterNode addressee)
+		{
+			ArgumentNullException.ThrowIfNull(envelopeIdParameter);
+
+			EnvelopeIdParameter = envelopeIdParameter;
+			Addressee = addressee;
+		}
+	}
+
+	internal class DeliveredPatternNode : ExpressionNode
 	{
 		internal ParameterNode AckIdParameter { get; }
-		internal string FromAddressee { get; }                    // null when the pattern omits `from <Addressee>`
+		internal ParameterNode FromAddressee { get; }                  // null when the pattern omits `from <Addressee>`
 		internal ParameterNode FromAddresseeInstanceParameter { get; } // null when no instance is named
 
-		internal TellAckPatternNode(ParameterNode ackIdParameter, string fromAddressee, ParameterNode fromAddresseeInstanceParameter)
+		internal DeliveredPatternNode(ParameterNode ackIdParameter, ParameterNode fromAddressee, ParameterNode fromAddresseeInstanceParameter)
 		{
 			ArgumentNullException.ThrowIfNull(ackIdParameter);
 			if (fromAddressee == null && fromAddresseeInstanceParameter != null)

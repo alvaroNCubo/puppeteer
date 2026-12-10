@@ -124,9 +124,31 @@ namespace Puppeteer.EventSourcing.Follower
 		// (detected=0, confirmed=0) since no checkpoint row exists yet.
 		internal long ReactionId => reactionId;
 
+		// A dry match replays the journal against the pattern and records the
+		// matches in LastMatches, but has no persistent identity: it neither
+		// registers itself in DiaryStorage.ReactionRegistry nor reads or writes a
+		// checkpoint, a frontier or a snapshot. Persistent backends guard their
+		// checkpoint store (positive entryId, monotonic cursor), so "match, then
+		// reset the cursor to genesis" is not an available shortcut for a query;
+		// not persisting is. Every Execute of a dry match therefore starts from
+		// genesis, which is exactly the "same pattern + same journal -> same
+		// result" property a query needs.
+		private bool isDryMatch;
+
+		internal Reaction AsDryMatch()
+		{
+			isDryMatch = true;
+			return this;
+		}
+
 		internal void RequestShutdown()
 		{
 			actorReactions?.RequestShutdown();
+
+			// The threaded flow does not need this: its push loop returns and Execute closes
+			// the observation on its own way out. An observation left open by a flow that has
+			// no loop has no other way to end, and shutting the reaction down is what ends it.
+			if (observationOpen) CloseObservation();
 		}
 
 		private List<ReactionEngine> reactionEngines;
@@ -197,9 +219,73 @@ namespace Puppeteer.EventSourcing.Follower
 		// - Implements LRU (Least Recently Used) with a 100-entry cap.
 		// - Each entry contains: (parsed Program, lastAccessTick for LRU).
 		// Purpose: avoid re-parsing the same script for every ActionEventData.
-		private Dictionary<int, (Program program, int lastAccessTick)> cachedPrograms;
+		// Mutable holder rather than a value tuple: the LRU tick is touched on EVERY event,
+		// and a tuple value can only be updated by re-inserting it into the dictionary.
+		private sealed class CachedActionProgram
+		{
+			internal Program Program;
+			internal int LastAccessTick;
+		}
+
+		private Dictionary<int, CachedActionProgram> cachedPrograms;
 		private int cacheAccessTick = 0;
 		private const int MAX_CACHE_SIZE = 100;
+
+		// ===== PER-ActionId SHAPE =====
+		// An Action's DECLARATION is fixed for its lifetime — every invocation of the same
+		// ActionId carries the same one; only the VALUES differ per entry. Two derivations of
+		// that declaration were nevertheless rebuilt on EVERY journal entry the reaction read:
+		// its text (serialised, then parsed straight back to reconstruct a shape already known)
+		// and the set of its declared parameter names (a fresh HashSet, refilled). Both are
+		// hoisted here, keyed by ActionId and filled on first sighting.
+		//
+		// NOT cached: the Parameters instance built from the declaration. That one holds this
+		// entry's values and is handed to the matcher as the per-event value source, so it must
+		// stay fresh per entry — sharing it would leak one invocation's arguments into the next.
+		// Lives and dies with cachedPrograms (built in Execute, released in ClearProgramCache),
+		// so a rerun re-derives it rather than trusting state from a previous pass.
+		private sealed class ActionShape
+		{
+			internal string Declarations;
+			internal HashSet<string> DeclaredNames;
+		}
+		private Dictionary<int, ActionShape> actionShapes;
+
+		// The Action's shape, derived once. Returns null when the Action is not in the
+		// handler's cache — the caller then behaves exactly as it did before any of this
+		// was cached.
+		private ActionShape GetActionShape(int actionId)
+		{
+			if (actionShapes != null && actionShapes.TryGetValue(actionId, out ActionShape cached)) return cached;
+
+			if (!actorHandler.TryGetAction(actionId, out var entry)) return null;
+
+			// Read from the frozen declarations, never from entry.Program.Parameters: that is a
+			// live instance owned by the invocation that runs the Action (see
+			// CommandCacheEntry.ParameterDeclarations).
+			Parameters declared;
+			try
+			{
+				declared = new Parameters(entry.ParameterDeclarations);
+			}
+			catch (Exception ex)
+			{
+				throw DeclarationCannotBeReadBack(actionId, entry.ParameterDeclarations, ex);
+			}
+
+			ActionShape shape = new ActionShape
+			{
+				Declarations = entry.ParameterDeclarations,
+				DeclaredNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+			};
+			foreach (var p in declared)
+			{
+				if (p?.Name != null) shape.DeclaredNames.Add(p.Name);
+			}
+
+			if (actionShapes != null) actionShapes[actionId] = shape;
+			return shape;
+		}
 
 		// ===== TRAJECTORY INDEX (event routing) =====
 		// Per-ActionId bitmask over Seek levels the ActionId can STRUCTURALLY satisfy (bit k
@@ -237,8 +323,52 @@ namespace Puppeteer.EventSourcing.Follower
 		private ActorReactions actorReactions;
 		private readonly EventDataPool pushEventDataPool = new EventDataPool(32);
 
+		// The journal's record-written subscription only APPENDS, so registering one per
+		// Execute would pile up a subscriber per call, each holding a dead ActorReactions.
+		// It is registered once and routes to whichever ActorReactions this Reaction is
+		// currently running under.
+		private bool cueSubscriptionRegistered;
+
+		// True while this reaction's OBSERVATION is open: the match tree, the program cache
+		// and the symbol table are alive and will accept more events.
+		//
+		// THE LIFETIME IS NAMED HERE ON PURPOSE, and a later change should not quietly tie
+		// it back to how long a call happens to take. Until this existed, the observation
+		// lived exactly as long as Execute did -- which worked only because a Cue ended in
+		// a push loop INSIDE that call, so "the call is running" and "the reaction is
+		// observing" were the same fact by accident. They are not the same fact: a runtime
+		// with no worker threads has no loop to hold the call open, and a Cue there is
+		// armed by an Execute that RETURNS and is carried forward by the commits that
+		// follow. Closing on the way out of Execute would hand those commits a match tree
+		// that had already been cleared -- events consumed, cursor advanced, nothing ever
+		// matched. Measured, not reasoned: the same act matched when read from the journal
+		// and did not when fed after Execute returned.
+		private bool observationOpen;
+
+		// Records one commit's fan-out may spend on this Cue before returning the thread to
+		// the command. See ActorReactions.PumpInline for why a bound here cannot starve the
+		// queue. Settable so a fixture can drive the tail case without journaling a hundred
+		// records to reach it; nothing in the framework changes it.
+		internal const int INLINE_CUE_BUDGET = 64;
+		internal int InlineCueBudget { get; set; } = INLINE_CUE_BUDGET;
+
+		// Drives the one-thread flow on a host that HAS worker threads. The flow is chosen
+		// by a capability probe; nothing in the framework sets this. Per Reaction on
+		// purpose, never process-wide: a static seam is read by whatever else runs beside
+		// it, which is exactly how a sibling fixture once passed alone and failed in suite.
+		internal bool ForceInlineCue { get; set; }
+
+		// True when this reaction must reduce on the thread that journals, because there is
+		// no other thread to hand the work to.
+		//
+		// Readable from outside because ACTIVATION has to follow the same answer: a host
+		// that arms a Cue must know whether Execute is going to return. Asking the reaction
+		// keeps that a single decision -- two independent seams could disagree, and the
+		// disagreement that matters would hang the host's Start on a push loop.
+		internal bool ReducesCueInline => ForceInlineCue || ActorHandler.HasNoWorkerThreads;
+
 		// B.2: Reaction-level match cache. Keyed by (Pattern, parsed Program
-		// AST, initial Parameters signature, expose data JSON). Negative
+		// AST, initial Parameters signature, Program parameters signature). Negative
 		// caching included: failed matches are stored with Matched=false so
 		// repeated events with identical inputs skip the matcher entirely.
 		// Single-threaded access assumed (consistent with cachedPrograms
@@ -262,12 +392,6 @@ namespace Puppeteer.EventSourcing.Follower
 		private int lastMatchesCursor;
 		private int lastMatchesCount;
 		private readonly object lastMatchesLock = new object();
-
-		// Shadow Replay — S3 (skip-preview). EntryIds that Elide reactions would mark
-		// in dry-run mode over a shadow, WITHOUT committing the elision. Accumulated by
-		// RecordWouldSkip; reset by ResetCounters.
-		private readonly List<long> wouldSkip = new List<long>();
-		private readonly object wouldSkipLock = new object();
 
 		internal Reaction(Reactions reactions, string name, ReactionMode mode, ReactionActivation activation)
 		{
@@ -343,21 +467,6 @@ namespace Puppeteer.EventSourcing.Follower
 			}
 		}
 
-		// Shadow Replay — S3. WouldSkip exposes, in skip-preview mode (dry-run over a
-		// shadow), the EntryIds that Elide reactions would mark WITHOUT committing the
-		// elision. It is to Elide what LastMatches is to matches: an observable buffer
-		// of "what it would elide", not a persisted effect. Read = snapshot copy.
-		public IReadOnlyList<long> WouldSkip
-		{
-			get
-			{
-				lock (wouldSkipLock)
-				{
-					return wouldSkip.ToArray();
-				}
-			}
-		}
-
 		public void ResetCounters()
 		{
 			Interlocked.Exchange(ref matchCount, 0);
@@ -378,11 +487,6 @@ namespace Puppeteer.EventSourcing.Follower
 				}
 				lastMatchesCursor = 0;
 				lastMatchesCount = 0;
-			}
-
-			lock (wouldSkipLock)
-			{
-				wouldSkip.Clear();
 			}
 		}
 
@@ -414,18 +518,6 @@ namespace Puppeteer.EventSourcing.Follower
 				lastMatchesBuffer[lastMatchesCursor] = snapshot;
 				lastMatchesCursor = (lastMatchesCursor + 1) % LastMatchesCapacity;
 				if (lastMatchesCount < LastMatchesCapacity) lastMatchesCount++;
-			}
-		}
-
-		// Shadow Replay — S3. Called from MatchTree.ExecuteCompleteMatch when the
-		// shadow runs in skip-preview: captures the batch of EntryIds that Elide
-		// would mark, WITHOUT committing (no MarkEventsAsElidedWithCheckpoint).
-		internal void RecordWouldSkip(long[] batch)
-		{
-			ArgumentNullException.ThrowIfNull(batch);
-			lock (wouldSkipLock)
-			{
-				wouldSkip.AddRange(batch);
 			}
 		}
 
@@ -477,6 +569,44 @@ namespace Puppeteer.EventSourcing.Follower
 		internal string MaterializeDestination => materializeDestination;
 
 		internal ReadOnlyCollection<ReactionEngine> ReactionEngines => reactionEngines.AsReadOnly();
+
+		// A free identifier that two Seeks use correlates names of two different scripts. Only
+		// a slot of puppet memory is the same storage in both, so every pattern learns which
+		// of its free identifiers are shared and binds those only to puppet memory. Recomputed
+		// on every OnMatch, since a later Seek can share a name with an earlier one.
+		internal void RefreshCrossSeekNames()
+		{
+			var namesBySeek = new List<HashSet<string>>();
+			foreach (ReactionEngine engine in reactionEngines)
+			{
+				var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+				for (int i = 0; i < engine.Patterns.Count; i++)
+				{
+					engine.Patterns[i].CollectFreeIdentifierNames(names);
+				}
+				namesBySeek.Add(names);
+			}
+
+			var shared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			for (int i = 0; i < namesBySeek.Count; i++)
+			{
+				for (int j = i + 1; j < namesBySeek.Count; j++)
+				{
+					foreach (string name in namesBySeek[i])
+					{
+						if (namesBySeek[j].Contains(name)) shared.Add(name);
+					}
+				}
+			}
+
+			foreach (ReactionEngine engine in reactionEngines)
+			{
+				for (int i = 0; i < engine.Patterns.Count; i++)
+				{
+					engine.Patterns[i].SetMemoryOnlyNames(shared);
+				}
+			}
+		}
 
 		// IActorIntrospection (ShowReactions) walks every defined Reaction;
 		// a Reaction with no Seek declared yet has an empty reactionEngines
@@ -585,6 +715,7 @@ namespace Puppeteer.EventSourcing.Follower
 			var parsedSpec = ForEachSpec.Parse(spec);
 			ValidateForEachSourcesCaptured(parsedSpec);
 			this.forEachSpec = parsedSpec;
+			ValidateExceptLastPlacement();
 
 			return this;
 		}
@@ -640,10 +771,18 @@ namespace Puppeteer.EventSourcing.Follower
 			&& actionType == ReactionActionType.Metadata
 			&& metadataKind == MetadataKind.Elide;
 
-		// Step 5 of the matrix: a Shadow (SkipPreview) does NOT touch the checkpoint — it neither commits (the
-		// dry-run branch of ExecuteCompleteMatch returns before the commit) nor resumes; it replays one-shot
-		// from genesis. That is why the frontier/snapshot resume is disabled under SkipPreview.
-		private bool UseClosedFrontierResume => IsCoverageElide && !actorHandler.SkipPreviewEnabled;
+		// Many().ExceptLast() keeps the per-seek scalar checkpoint: each pass ends by handing
+		// every bucket to the store (its superseded members and its key's last), then moves
+		// the checkpoint to where the pass got (MatchTree.ElideSupersededMembers). The next
+		// pass starts there with no bucket to rebuild: the store, not the Reaction, remembers
+		// each key's last.
+		private bool IsExceptLastElide => ExceptLastSeek != null
+			&& actionType == ReactionActionType.Metadata
+			&& metadataKind == MetadataKind.Elide;
+
+		private ReactionEngine ExceptLastSeek => reactionEngines.Find(engine => engine.IsExceptLast);
+
+		private bool UseClosedFrontierResume => IsCoverageElide;
 
 		private static readonly HashSet<string> ReservedSeekNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
 		{
@@ -699,6 +838,7 @@ namespace Puppeteer.EventSourcing.Follower
 			var engine = new ReactionEngine(this, patternDescription, isFinalSeek: false);
 
 			this.reactionEngines.Add(engine);
+			ValidateExceptLastPlacement();
 
 			return engine;
 		}
@@ -717,6 +857,7 @@ namespace Puppeteer.EventSourcing.Follower
 			var engine = new ReactionEngine(this, patternDescription, isFinalSeek: true);
 
 			this.reactionEngines.Add(engine);
+			ValidateExceptLastPlacement();
 
 			return engine;
 		}
@@ -848,10 +989,9 @@ namespace Puppeteer.EventSourcing.Follower
 		// track outside coverage) but to CLAMP it: the persisted frontier is (oldest parked
 		// anchor - 1) and the scalar cursor may never resume past it. Re-reading more is
 		// idempotent — the elision commits by membership — so the clamp is safe in both
-		// directions. Disabled under Shadow/SkipPreview, which never touches the checkpoint.
+		// directions.
 		private bool UseParkedFrontierClamp => HasAgedClosingSeek
-			&& !IsCoverageElide
-			&& !actorHandler.SkipPreviewEnabled;
+			&& !IsCoverageElide;
 
 		internal int MaxDepth
 		{
@@ -926,8 +1066,8 @@ namespace Puppeteer.EventSourcing.Follower
 			// Validate ThenFinalSeek (if present, it must be the last Seek).
 			ValidateFinalSeek();
 
-			// K.2: Exact-family quantifiers (None/One/Exactly) require .Within(...)
-			// — without a window there is no closing point in an open journal.
+			// K.2: an ABSENCE needs a closing boundary, and a FINAL one has no later
+			// seek to supply it, so it must name a window (see ValidateExactRequiresWithin).
 			ValidateExactRequiresWithin();
 
 			// (c) Quantifiers are mandatory on a multi-seek reaction (see ValidateQuantifiersPresent).
@@ -936,11 +1076,21 @@ namespace Puppeteer.EventSourcing.Follower
 			// F3 .Aged: the settling gate belongs to the closing seek (see ValidateAgedOnClosingSeek).
 			ValidateAgedOnClosingSeek();
 
+			// Many().ExceptLast() needs a single Many Seek and Metadata.Elide() (see ValidateExceptLastPlacement).
+			ValidateExceptLastPlacement();
+			if (ExceptLastSeek != null && actionType == ReactionActionType.None)
+				throw new LanguageException($"Reaction '{name}': Many().ExceptLast() needs its action, .Metadata.Elide().");
+
 			var diaryStorage = DiaryStorage;
 
 			// Step 0: resolve the ReactionId using the Reaction's textual form.
-			string formattedReaction = Write();
-			this.reactionId = diaryStorage.GetOrCreateReactionId(formattedReaction);
+			// A dry match keeps the "never executed" sentinel: it owns no registry
+			// row, so nothing below may address the storage by its id.
+			if (!isDryMatch)
+			{
+				string formattedReaction = Write();
+				this.reactionId = diaryStorage.GetOrCreateReactionId(formattedReaction);
+			}
 
 			// Step 1: compute the maximum depth N across all ReactionEngines.
 			var maxDepth = 0;
@@ -962,23 +1112,27 @@ namespace Puppeteer.EventSourcing.Follower
 			// rehydration already filters elided events automatically, and the checkpoint
 			// correctly indicates "I have processed up to here" regardless of elision.
 			// PHASE 5A-2: load two-phase checkpoint (detected, confirmed).
+			// A dry match has no checkpoint row to load: it always replays from genesis.
 			Dictionary<int, (long detected, long confirmed)> checkpointTuples = new Dictionary<int, (long, long)>();
-			int patternId = 0;
-			foreach (var engine in reactionEngines)
+			if (!isDryMatch)
 			{
-				var (detected, confirmed) = diaryStorage.GetReactionCheckpoint(reactionId, patternId);
-				checkpointTuples[patternId] = (detected, confirmed);
-
-				// Use Detected to determine where to start rehydrating from.
-				if (detected > 0)
+				int patternId = 0;
+				foreach (var engine in reactionEngines)
 				{
-					checkpointVector.Set(patternId, detected);
-				}
-				patternId++;
-			}
+					var (detected, confirmed) = diaryStorage.GetReactionCheckpoint(reactionId, patternId);
+					checkpointTuples[patternId] = (detected, confirmed);
 
-			// PHASE 5A-2: detect and retry pending actions (detected > confirmed).
-			RetryPendingActions(reactionId, checkpointTuples);
+					// Use Detected to determine where to start rehydrating from.
+					if (detected > 0)
+					{
+						checkpointVector.Set(patternId, detected);
+					}
+					patternId++;
+				}
+
+				// PHASE 5A-2: detect and retry pending actions (detected > confirmed).
+				RetryPendingActions(reactionId, checkpointTuples);
+			}
 
 			// Validate monotonicity of the loaded checkpoint.
 			checkpointVector.ValidateMonotonicity();
@@ -991,13 +1145,26 @@ namespace Puppeteer.EventSourcing.Follower
 			reactionAction.ActionType = actionType;
 			reactionAction.MetadataKind = metadataKind;
 			reactionAction.ElideTargetSeeks = elideTargetSeeks;
+			reactionAction.ElideExceptLast = IsExceptLastElide;
 
 			// Resolve the Seek index up to which the rehydration mode applies.
 			int untilSeekIndex = GetSeekIndexByName(hydrationUntilSeek);
 
-			matchTree = new MatchTree(ActorHandler, reactionAction, hydrationMode, untilSeekIndex, checkpointVector, diaryStorage, reactionId, forEachSpec: forEachSpec);
+			// A second Execute over a reaction whose observation is still open replaces it, so
+			// the one being left behind is closed first: its frontier is persisted and its tree
+			// released here rather than leaked. Only a flow that keeps the observation open past
+			// Execute can reach this -- the other one closed on its own way out.
+			if (observationOpen) CloseObservation();
+
+			// MatchTree persists nothing for reactionId 0 (its "no persistent identity"
+			// value), which is what a dry match must hand it: the Reaction keeps its own
+			// long.MinValue sentinel for the introspection surface.
+			long matchTreeReactionId = isDryMatch ? 0 : reactionId;
+			matchTree = new MatchTree(ActorHandler, reactionAction, hydrationMode, untilSeekIndex, checkpointVector, diaryStorage, matchTreeReactionId, forEachSpec: forEachSpec);
+			matchTree.ConsumesFaultedMatch = ContinuesPastFaultedEntry;
 			symbolTable = new SymbolTable();
-			cachedPrograms = new Dictionary<int, (Program program, int lastAccessTick)>();
+			cachedPrograms = new Dictionary<int, CachedActionProgram>();
+			actionShapes = new Dictionary<int, ActionShape>();
 			actionIdSeekMask = new Dictionary<int, long>();
 
 			// Resume optimization (checkpoint redesign, steps 2-4 — notes/reactions-checkpoint-policy.md).
@@ -1111,26 +1278,63 @@ namespace Puppeteer.EventSourcing.Follower
 				});
 			}
 
-			// Step 4A: in Cue mode, register the callback BEFORE the batch to capture concurrent events.
-			if (mode == ReactionMode.Cue)
+			// Step 4A: in Cue mode, subscribe to the journal BEFORE the batch to capture
+			// concurrent events.
+			//
+			// The subscription is where the two flows part, and it is the WHOLE parting: the
+			// threaded one hands the record to a queue that a loop of its own drains, and the
+			// one-thread one drains it right there. Nothing in the command path changes,
+			// because the point this callback runs at is already what the other flow was
+			// asking a thread for: after the commit, outside the write lock, in journal order.
+			bool inlineCue = mode == ReactionMode.Cue && ReducesCueInline;
+			if (mode == ReactionMode.Cue && !cueSubscriptionRegistered)
 			{
-				actorReactions.ActivatePushMode();
+				cueSubscriptionRegistered = true;
 				actorHandler.AddRecordWrittenCallback((entryId, record) =>
 				{
-					actorReactions.EnqueuePushEvent(entryId, record);
+					ActorReactions running = actorReactions;
+					if (running == null) return;
+
+					running.EnqueuePushEvent(entryId, record);
+					if (inlineCue) running.PumpInline(pushEventDataPool, InlineCueBudget);
 				});
 			}
 
 			// Steps 4B-6: DiaryStorage produces events one by one (batch catch-up).
-			bool includeExposeData = true;
-			diaryStorage.RehydrateFromEvent(actorReactions, afterEntryId, includeExposeData);
+			diaryStorage.RehydrateFromEvent(actorReactions, afterEntryId);
 
-			// Step 6B: in Cue mode, enter the push loop (filters out events already processed in the batch).
-			if (mode == ReactionMode.Cue && !cancellationToken.IsCancellationRequested)
+			// Step 6B: in Cue mode, enter the push loop (filters out events already processed
+			// in the batch). The one-thread flow has no loop to enter: it has already armed
+			// the subscription above and caught up, so Execute RETURNS and the next commit
+			// carries the reaction forward.
+			if (mode == ReactionMode.Cue && !inlineCue && !cancellationToken.IsCancellationRequested)
 			{
 				System.Diagnostics.Debug.WriteLine($"[Reaction] '{Name}' entering push mode after catch-up (lastProcessed={lastProcessedEntryId})");
 				actorReactions.RunPushLoop(pushEventDataPool);
 			}
+
+			// The observation of a flow that has no loop stays OPEN when Execute returns: the
+			// commits that follow are what carry it, and they need the match tree the close
+			// below would clear. Everything the close does -- the frontier, the metrics, the
+			// clear -- then happens at shutdown instead, which is the same moment the threaded
+			// flow reaches when its loop finally exits.
+			if (inlineCue)
+			{
+				observationOpen = true;
+				return;
+			}
+
+			CloseObservation();
+		}
+
+		// What ends an observation: persist where it got to, report, and release. Extracted
+		// from the tail of Execute so that the two flows can END it at different moments
+		// without either of them owning a copy of the steps. Reached from Execute for a flow
+		// that runs its own loop, and from RequestShutdown for one that does not.
+		private void CloseObservation()
+		{
+			observationOpen = false;
+			DiaryStorage diaryStorage = DiaryStorage;
 
 			// Step 7: log optimization and diagnostic metrics.
 			System.Diagnostics.Debug.WriteLine($"");
@@ -1153,7 +1357,7 @@ namespace Puppeteer.EventSourcing.Follower
 
 			// Resume optimization (checkpoint redesign, steps 2-4). Persist the two global
 			// cursors BEFORE clearing the matchTree (the closed-frontier is computed from its open
-			// roots). Coverage only, never under Shadow/SkipPreview (step 5).
+			// roots). Coverage only.
 			if (UseClosedFrontierResume && reactionId > 0)
 			{
 				var (prevHighWater, prevClosedFrontier) = diaryStorage.GetReactionFrontier(reactionId);
@@ -1261,7 +1465,7 @@ namespace Puppeteer.EventSourcing.Follower
 		private MetadataKind metadataKind = MetadataKind.None;
 
 		// Destination set by .Metadata.Materialize(destination). Read in
-		// ExecuteAction / OnRehydrationCompleted to build the
+		// ExecuteAction to build the
 		// (DiaryId, ReactionId, Destination) row consumed by the external
 		// delivery worker. Null when metadataKind != Materialize.
 		private string materializeDestination;
@@ -1310,6 +1514,7 @@ namespace Puppeteer.EventSourcing.Follower
 			this.scriptForCmd = script;
 			this.scriptForChk = when;  // null when no `when:` was supplied
 			this.actionType = ReactionActionType.Program;
+			ValidateExceptLastPlacement();
 		}
 
 		// Build-time guard for the Program plane. `.Program.Emit(...)` runs read-only
@@ -1404,6 +1609,68 @@ namespace Puppeteer.EventSourcing.Follower
 				}
 			}
 			this.elideTargetSeeks = elideSeeks;
+			ValidateExceptLastPlacement();
+		}
+
+		// Many().ExceptLast() makes a bucket's members every entry but its latest one, which
+		// stays as the key's last, and that is a fact about the entry and its key alone only
+		// when the bucket is the whole trajectory: one Seek, Many, with no count to reach and
+		// no ForEach. Its action is Metadata.Elide(): "all but the latest" is what makes the
+		// members superseded, and the elision is what acts on that. Checked by every builder
+		// step that could break it, and again at Execute.
+		internal void ValidateExceptLastPlacement()
+		{
+			ReactionEngine seek = ExceptLastSeek;
+			if (seek == null) return;
+
+			string target = seek.PatternDescription;
+			const string why = "ExceptLast() makes the members of a bucket the entries a later entry of the same key superseded, and "
+				+ "superseded is a property of the entry and its key alone only when the Many Seek is the whole trajectory. ";
+
+			if (reactionEngines.Count != 1)
+				throw new LanguageException(
+					$"Reaction '{name}': Seek(\"{target}\").Many().ExceptLast() needs a single-Seek Reaction, and this one has {reactionEngines.Count} Seeks. " + why +
+					"Inside a multi-Seek trajectory a member's bucket hangs from the earlier legs, which close, leave their windows and resume " +
+					"from per-Seek checkpoints, so the latest member of a trajectory is not a stable fact about the journal. Put the correlation " +
+					"in the single Seek's pattern (its '$' variables are the key), or use Elide(seek) on a complete match.");
+			if (seek.AtLeastCount.HasValue)
+				throw new LanguageException(
+					$"Reaction '{name}': Seek(\"{target}\").Many().ExceptLast() does not take AtLeast(n). Every member but the latest is " +
+					"superseded whatever the count, so there is no threshold to wait for.");
+			if (forEachSpec != null)
+				throw new LanguageException(
+					$"Reaction '{name}': Seek(\"{target}\").Many().ExceptLast() does not combine with ForEach: a coverage trajectory closes " +
+					"when its obligations are discharged, which is a complete match, not a supersession.");
+			if (actionType != ReactionActionType.None
+				&& (actionType != ReactionActionType.Metadata || metadataKind != MetadataKind.Elide))
+				throw new LanguageException(
+					$"Reaction '{name}': Seek(\"{target}\").Many().ExceptLast() takes .Metadata.Elide() as its action. Its members are the " +
+					"entries a later one of their key superseded, and eliding them is the action that means something for them.");
+		}
+
+		// The end of a pass: a Job's read, a Cue's catch-up, a drain of the Cue's queue. The
+		// passes of an ExceptLast elision are where it marks (MatchTree.ElideSupersededMembers);
+		// nothing else acts here. Runs on the thread that feeds the Reaction its entries.
+		internal void EndPass()
+		{
+			if (!IsExceptLastElide) return;
+			matchTree?.ElideSupersededMembers(lastProcessedEntryId);
+		}
+
+		// A superseded-members mark that did not happen. Reported like a faulted entry of an
+		// eliding Job: the pass continues, and the members are either left for the next pass
+		// (retried) or left in the journal as they are.
+		internal void ReportSupersededElisionFault(long survivor, long[] superseded, Exception cause, bool retried)
+		{
+			ArgumentNullException.ThrowIfNull(superseded);
+			ArgumentNullException.ThrowIfNull(cause);
+
+			string consequence = retried
+				? "they stay in the bucket, the next pass marks them again, and the resume cursor waits for it"
+				: "they are left in the journal as they are (not elided), and not offered again";
+			ReportFault(
+				$"[Reaction '{Name}'] could not elide {superseded.Length} entries superseded by EntryId={survivor}: " +
+				$"{cause.GetType().Name}: {cause.Message}. {consequence}.", cause);
 		}
 
 		internal void SetOutboxAction(string destination, string payload)
@@ -1412,6 +1679,7 @@ namespace Puppeteer.EventSourcing.Follower
 			this.actionType = ReactionActionType.Outbox;
 			this.outboxDestination = destination;
 			this.outboxPayloadTemplate = payload;
+			ValidateExceptLastPlacement();
 		}
 
 		private void EnsureNoActionConfigured()
@@ -1434,7 +1702,7 @@ namespace Puppeteer.EventSourcing.Follower
 			if (string.IsNullOrEmpty(outboxPayloadTemplate) || matched == null)
 				return outboxPayloadTemplate ?? string.Empty;
 
-			string rendered = outboxPayloadTemplate;
+			string rendered = bodyOutboxPayloadTemplate ?? outboxPayloadTemplate;
 			foreach (var p in matched)
 			{
 				if (p.Name == "Now" || p.Name == "Ip" || p.Name == "User") continue;
@@ -1505,7 +1773,7 @@ namespace Puppeteer.EventSourcing.Follower
 				// EWI (Error/Warning). An advisory Information message does not skip the emit.
 				if (!string.IsNullOrEmpty(this.scriptForChk))
 				{
-					actorHandler.PerformChk(this.scriptForChk, parameters, out bool checkBlocked);
+					actorHandler.PerformChk(ScriptForChkToRun, parameters, out bool checkBlocked);
 					if (checkBlocked)
 					{
 						return; // check conditioned the emit (Error/Warning) → skip it
@@ -1521,7 +1789,7 @@ namespace Puppeteer.EventSourcing.Follower
 					? this.outputSinkFormatter
 					: actorHandler.OutputTargetFormatter;
 
-				string emitted = actorHandler.PerformEmit(this.scriptForCmd, parameters, sink, sinkFormat);
+				string emitted = actorHandler.PerformEmit(ScriptForCmdToRun, parameters, sink, sinkFormat);
 
 				// Push channel (Paper 9 / OutputTarget): if a sink is configured and
 				// the projection is non-empty, deliver it. This is the EPHEMERAL
@@ -1615,7 +1883,7 @@ namespace Puppeteer.EventSourcing.Follower
 					actorHandler.CausationTellReactionName = this.name;
 					try
 					{
-						actorHandler.PerformCmd(this.scriptForCmd, parameters);
+						actorHandler.PerformCmd(ScriptForCmdToRun, parameters);
 					}
 					catch (LanguageException ex)
 					{
@@ -1628,9 +1896,11 @@ namespace Puppeteer.EventSourcing.Follower
 						// eaten) so the checkpoint stays unconfirmed and the match is retried.
 						throw new LanguageException(
 							$"Reaction '{name}': the .Causation.Continue(...) body failed to execute — {ex.Message} "
-							+ $"Every identifier referenced in a Causation body must be a match capture declared in the "
-							+ $"OnMatch pattern (e.g. $accountNumber), a parameter, or an already-defined variable; a name "
-							+ $"that is none of these resolves as an undefined actor variable.");
+							+ $"An identifier in a Causation body resolves to a match capture declared in an OnMatch "
+							+ $"pattern (e.g. $accountNumber, read as @accountNumber), to an argument of the closing "
+							+ $"Seek's entry read as @name, to an argument of an earlier Seek's entry read as "
+							+ $"SeekName.@name, or to an already-defined actor variable; a name that is none of these "
+							+ $"resolves as an undefined actor variable. {DescribeClosingEntryArguments()}");
 					}
 					finally
 					{
@@ -1654,6 +1924,22 @@ namespace Puppeteer.EventSourcing.Follower
 			}
 		}
 
+		// An elision never splits an attention commitment (ActorHandler.
+		// RequireElisionKeepsCommitmentsWhole). The refused batch is dropped, so it marks
+		// nothing now and cannot be flushed later.
+		private void RequireElisionKeepsCommitmentsWhole(DiaryStorage diaryStorage, long[] eventIds)
+		{
+			try
+			{
+				actorHandler.RequireElisionKeepsCommitmentsWhole(eventIds, diaryStorage.EventElisionStorage);
+			}
+			catch (LanguageException)
+			{
+				reactionAction.EventIdsToSkip.Clear();
+				throw;
+			}
+		}
+
 		// Metadata plane runtime: journal-level bookkeeping with no state
 		// change or causation. The MetadataKind sub-distinction selects
 		// between elide (Distill substrate) and materialize (external
@@ -1668,6 +1954,7 @@ namespace Puppeteer.EventSourcing.Follower
 			switch (metadataKind)
 			{
 				case MetadataKind.Elide:
+					RequireElisionKeepsCommitmentsWhole(DiaryStorage, eventIds);
 					DiaryStorage.EventElisionStorage.MarkEventsAsElided(eventIds, (int)reactionId, DateTime.Now);
 					LabInstrumentation.OnReactionElide?.Invoke(eventIds, (int)reactionId);
 					break;
@@ -1750,6 +2037,15 @@ namespace Puppeteer.EventSourcing.Follower
 				sb.AppendLine();
 			}
 
+			// Part of the identity only when declared, so the identity of every other Reaction
+			// (and the checkpoint stored under it) is unchanged. An ExceptLast elision keeps its own
+			// checkpoint and its keys' lasts, and must not share them with a plain one of the same shape.
+			ReactionEngine exceptLastSeek = ExceptLastSeek;
+			if (exceptLastSeek != null)
+			{
+				sb.AppendLine($"ExceptLast: {exceptLastSeek.PatternDescription}");
+			}
+
 			return sb.ToString();
 		}
 
@@ -1763,10 +2059,32 @@ namespace Puppeteer.EventSourcing.Follower
 		{
 			cachedProgram = null;
 			cachedProgramIsCanonical = false;
+			script = null;
+
+			// Rule 1, decided before anything is extracted: a pure-domain reaction observes
+			// ActorV2 Actions (Define+Invocation), never V1-style literal Script commands, so a
+			// ScriptEvent is not a candidate for it. Reactions that tell/ack are NOT
+			// pure-domain (IsPureDomainReaction() is false) and keep observing their Script
+			// sentences. Meeting one is normal, not a fault: any actor that has ever told
+			// journals Script sentences of its own, and a domain reaction walks past them on
+			// every replay — hence a skip and a one-time hint, never an exception. Deciding it
+			// here rather than after extraction is what makes the rule structural: a pure-domain
+			// reaction has no path that obtains script text from a Script entry.
+			if (IsScriptEntryOutsideThisReactionsPlane(eventData))
+			{
+				symbolTable.CurrentActionParameterNames = null;
+				symbolTable.CurrentActionArguments = null;
+				return false;
+			}
 
 			script = ExtractScript(eventData);
 			if (script == null) return false;
 
+			// (Assembled Verb / Recognition) A match runs on two planes at once: the pattern
+			// executes against the Action's DEFINITION (cachedPrograms[ActionId] — the verb's
+			// constitution, parsed once), while $-captures read this entry's INVOCATION values
+			// (CurrentActionArguments — the exercise). One verb, many exercises: each
+			// ActionEventData yields its own match with its own captured values.
 			if (eventData is ActionEventData actionData)
 			{
 				// Hang the Action's AUTHORITATIVE declared-parameter names on the symbol table
@@ -1802,7 +2120,7 @@ namespace Puppeteer.EventSourcing.Follower
 				// Get the cached Program to pass it into pattern matching.
 				if (cachedPrograms.TryGetValue(actionData.ActionId, out var entry))
 				{
-					cachedProgram = entry.program;
+					cachedProgram = entry.Program;
 					// Canonical: same Program reference is reused across every event
 					// with this ActionId, so MatchCache entries on (Program, ...)
 					// have meaningful hit rates.
@@ -1815,28 +2133,6 @@ namespace Puppeteer.EventSourcing.Follower
 				// event's matching (e.g. a tell/ack Script event).
 				symbolTable.CurrentActionParameterNames = null;
 				symbolTable.CurrentActionArguments = null;
-
-				// Rule 1: a pure-domain reaction observes ActorV2 Actions (Define+Invocation),
-				// never V1-style literal Script commands, so a ScriptEvent is not a candidate
-				// for it — skip it (no match). Reactions that tell/ack or expose are NOT
-				// pure-domain (IsPureDomainReaction() is false) and keep observing their Script
-				// sentences. A one-time Debug hint helps diagnose a producer that still emits a
-				// Script where the reaction expects an Action.
-				if (eventData is ScriptEventData && IsPureDomainReaction())
-				{
-					if (!ruleOneScriptAdvisoryLogged)
-					{
-						ruleOneScriptAdvisoryLogged = true;
-						// Debug, not Error: it is a diagnostic hint, not a failure — and
-						// ConsoleLogger.Error requires a non-null exception. Debug is null-safe.
-						actorHandler?.Logger?.Debug(
-							$"[Reaction '{Name}'] skipped a literal ScriptEvent (EntryId={eventData.EntryId}): "
-							+ "domain reactions observe ActorV2 Actions (Define+Invocation), not V1-style literal "
-							+ "Script commands. Migrate the producing endpoint to a parametrized V2 command "
-							+ "(actor.Using(script).WithParameters(...)) so the reaction observes an Action.");
-					}
-					return false;
-				}
 
 				// B.2 ext: last-executed-script fast path. Push-mode Cue/Job
 				// Reactions typically consume an entry within microseconds of
@@ -1874,15 +2170,7 @@ namespace Puppeteer.EventSourcing.Follower
 		// so in practice this returns the real signature).
 		private HashSet<string> GetDeclaredParameterNames(int actionId)
 		{
-			if (!actorHandler.TryGetAction(actionId, out var entry) || entry.Program?.Parameters == null)
-				return null;
-
-			var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-			foreach (var p in entry.Program.Parameters)
-			{
-				if (p?.Name != null) names.Add(p.Name);
-			}
-			return names;
+			return GetActionShape(actionId)?.DeclaredNames;
 		}
 
 		// The invocation's argument VALUES for a cached Action, built fresh from the
@@ -1892,14 +2180,22 @@ namespace Puppeteer.EventSourcing.Follower
 		// resolved Action program read-only. A value that fails to deserialize leaves its
 		// parameter unset (partial); the capture contract then treats that unresolved
 		// DECLARED parameter gracefully (no hard error). Returns null when not cached.
+		private LanguageException DeclarationCannotBeReadBack(int actionId, string declarations, Exception cause)
+		{
+			return ReactionDefinitionFault.Mark(new LanguageException(
+				$"[Reaction '{Name}'] the parameter declaration of ActionId={actionId} could not be read back: " +
+				$"{cause.Message}. Declaration: '{declarations}'."));
+		}
+
 		private Parameters BuildInvocationArguments(ActionEventData actionData)
 		{
-			if (!actorHandler.TryGetAction(actionData.ActionId, out var entry) || entry.Program?.Parameters == null)
+			ActionShape shape = GetActionShape(actionData.ActionId);
+			if (shape == null)
 			{
 				return null;
 			}
 
-			string declarations = entry.Program.Parameters.ParametersAsString();
+			string declarations = shape.Declarations;
 			Parameters args;
 			try
 			{
@@ -1918,9 +2214,7 @@ namespace Puppeteer.EventSourcing.Follower
 				// What it must NOT stay is anonymous. The codec's own message names neither the
 				// Action nor the Reaction, so a production stack pointed at the string parser with
 				// nothing to correlate it to. Re-throw with both, plus the declaration that failed.
-				throw new LanguageException(
-					$"[Reaction '{Name}'] the parameter declaration of ActionId={actionData.ActionId} could not be read back: " +
-					$"{ex.Message}. Declaration: '{declarations}'.");
+				throw DeclarationCannotBeReadBack(actionData.ActionId, declarations, ex);
 			}
 
 			try
@@ -1938,10 +2232,9 @@ namespace Puppeteer.EventSourcing.Follower
 		}
 
 		// Rule 1 (round 1, advisory): true when this Reaction's pattern is PURELY a DOMAIN-CALL
-		// pattern — it has at least one Seek and NO Seek references `tell` or `expose`. Both are
-		// excluded because they are NOT domain-call patterns: a `tell`/`tell ack` pattern
-		// legitimately observes Script sentences, and an `expose` pattern matches the event's
-		// exposeData (orthogonal to Script-vs-Action — exposeData rides on either). Rule 1
+		// pattern — it has at least one Seek and NO Seek references `tell`. A `tell`/`delivered`
+		// pattern is excluded because it is NOT a domain-call pattern: it legitimately observes
+		// Script sentences. Rule 1
 		// targets ONLY domain-call patterns (`[T].Method(...)`, ctor, assignment), which is
 		// where "observe an Action, not a literal Script" applies. Computed once (patterns are
 		// fixed after definition) and cached.
@@ -1960,7 +2253,9 @@ namespace Puppeteer.EventSourcing.Follower
 					{
 						hasPattern = true;
 						string text = engine.Patterns[i].PatternText;
-						if (Lexer.SourceContainsToken(text, TokenType.tell) || Lexer.SourceContainsToken(text, TokenType.expose))
+						if (Lexer.SourceContainsToken(text, TokenType.tell)
+					|| Lexer.SourceContainsToken(text, TokenType.delivered)
+					|| Lexer.SourceContainsToken(text, TokenType.undelivered))
 						{
 							anyNonDomain = true;
 							break;
@@ -1975,6 +2270,29 @@ namespace Puppeteer.EventSourcing.Follower
 
 		// Rule 1 advisory is emitted at most once per Reaction lifetime.
 		private bool ruleOneScriptAdvisoryLogged;
+
+		// Rule 1, in one place: is this entry a literal Script sentence lying outside the plane
+		// this reaction reads? True only for a pure-domain reaction meeting a ScriptEvent. Both
+		// enforcement points call this, so the rule has a single definition and a later flow
+		// cannot re-decide it differently — the earliest point in per-event resolution skips the
+		// entry, and ExtractScript refuses to hand over the text, so no caller can obtain it.
+		private bool IsScriptEntryOutsideThisReactionsPlane(EventData eventData)
+		{
+			if (eventData is not ScriptEventData || !IsPureDomainReaction()) return false;
+
+			if (!ruleOneScriptAdvisoryLogged)
+			{
+				ruleOneScriptAdvisoryLogged = true;
+				// Debug, not Error: it is a diagnostic hint, not a failure — and
+				// ConsoleLogger.Error requires a non-null exception. Debug is null-safe.
+				actorHandler?.Logger?.Debug(
+					$"[Reaction '{Name}'] skipped a literal ScriptEvent (EntryId={eventData.EntryId}): "
+					+ "domain reactions observe ActorV2 Actions (Define+Invocation), not V1-style literal "
+					+ "Script commands. Issue the producing command through the ActorV2 interface "
+					+ "(actor.Using(script).PerformCommand(), with or without parameters) so the reaction observes an Action.");
+			}
+			return true;
+		}
 
 		// ===== REFERENCE RESOLUTION FOR ActionEventData (Commits C-D-E) =====
 		// Runs ONLY THE FIRST TIME an ActionId is seen (cache miss).
@@ -2043,9 +2361,12 @@ namespace Puppeteer.EventSourcing.Follower
 
 				// Validate that the cache's parameter structure matches the event's,
 				// and build real Parameters for IN/INOUT/EVAL from actionData.Arguments.
-				var cacheParameters = entry.Program.Parameters;
+				// The Action's shape comes from its frozen declarations: entry.Program.Parameters
+				// is a live instance owned by the invocation that runs the Action, which another
+				// thread may be filling, clearing or recycling through the pool while this reads.
+				var cacheParameters = new Parameters(entry.ParameterDeclarations);
 
-				var eventParameters = new Parameters(cacheParameters.ParametersAsString());
+				var eventParameters = new Parameters(entry.ParameterDeclarations);
 
 				// (b) read-only-reuse: value deserialization is NON-FATAL for the reaction's
 				// matching. Observed values come from the invocation channel
@@ -2086,6 +2407,11 @@ namespace Puppeteer.EventSourcing.Follower
 
 				// Logging: show registered parameters.
 				// Playbill final refactor: IsNow is no longer filtered (there is no SystemParameter — everything is a user param).
+				// Compiled out of a release build for the same reason as its twin in
+				// SolveActionParameters: rendering the values is work whose only consumer is a
+				// conditional call. This one runs once per ActionId rather than per event, so
+				// it costs far less -- it is guarded to keep one rule for both.
+#if DEBUG
 				System.Diagnostics.Debug.WriteLine($"[SolveActionReferences] Parameters registered for ActionId={actionData.ActionId}:");
 				foreach (var param in eventParameters)
 				{
@@ -2099,6 +2425,7 @@ namespace Puppeteer.EventSourcing.Follower
 
 					System.Diagnostics.Debug.WriteLine($"  - {param.Name} : {param.ParameterType.Name} [{modifierStr}] = {valueStr}");
 				}
+#endif
 
 				// Load parameters into the program and resolve references. Do NOT recompute
 				// Eval parameters here: the Reaction is a static matcher, not the transactional
@@ -2126,13 +2453,13 @@ namespace Puppeteer.EventSourcing.Follower
 				// If the cache is full, evict the least recently used entry.
 				if (cachedPrograms.Count >= MAX_CACHE_SIZE)
 				{
-					int lruActionId = cachedPrograms.OrderBy(kvp => kvp.Value.lastAccessTick).First().Key;
+					int lruActionId = cachedPrograms.OrderBy(kvp => kvp.Value.LastAccessTick).First().Key;
 					cachedPrograms.Remove(lruActionId);
 					System.Diagnostics.Debug.WriteLine($"[SolveActionReferences] Cache full, evicted ActionId={lruActionId} (LRU)");
 				}
 
 				cacheAccessTick++;
-				cachedPrograms[actionData.ActionId] = (program, cacheAccessTick);
+				cachedPrograms[actionData.ActionId] = new CachedActionProgram { Program = program, LastAccessTick = cacheAccessTick };
 
 				// Count parameters for metrics.
 				// Playbill final refactor: IsNow is no longer filtered — every parameter is a user parameter.
@@ -2219,19 +2546,27 @@ namespace Puppeteer.EventSourcing.Follower
 				return;
 			}
 
-			// Update lastAccessTick for LRU (Commit E).
-			cacheAccessTick++;
-			cachedPrograms[actionData.ActionId] = (cacheEntry.program, cacheAccessTick);
+			// Update the LRU tick for this entry (Commit E). A mutable holder makes this a
+			// field write; as a value tuple it was a re-insertion into the dictionary -- a hash
+			// and a bucket write per journal entry, to move an integer.
+			cacheEntry.LastAccessTick = ++cacheAccessTick;
 			cacheHits++;
 
 			try
 			{
 				// Reload ONLY parameter values (structure is already resolved).
-				cacheEntry.program.Parameters.LoadArguments(actionData.Arguments);
+				cacheEntry.Program.Parameters.LoadArguments(actionData.Arguments);
 
 				// Playbill final refactor: IsNow is no longer filtered.
+				// The whole rendering loop is compiled out of a release build, not just the
+				// writes: Debug.WriteLine is [Conditional("DEBUG")], so the CALL disappears
+				// while surrounding statements would not. Rendering a value means GetValue()
+				// (boxing a value type) plus a ToString() allocation, per parameter per event,
+				// for a consumer that no longer exists. This runs on the hottest path the
+				// reaction has -- once for every journaled invocation it reads.
+#if DEBUG
 				System.Diagnostics.Debug.WriteLine($"[SolveActionParameters] Reloaded parameter values for ActionId={actionData.ActionId}:");
-				foreach (var param in cacheEntry.program.Parameters)
+				foreach (var param in cacheEntry.Program.Parameters)
 				{
 					string modifierStr = param.ParameterModifier == Parameter.In ? "IN" :
 										 param.ParameterModifier == Parameter.Out ? "OUT" :
@@ -2243,6 +2578,7 @@ namespace Puppeteer.EventSourcing.Follower
 
 					System.Diagnostics.Debug.WriteLine($"  - {param.Name} : {param.ParameterType.Name} [{modifierStr}] = {valueStr}");
 				}
+#endif
 			}
 			catch (Exception ex)
 			{
@@ -2261,8 +2597,13 @@ namespace Puppeteer.EventSourcing.Follower
 		// matched an earlier seek of the same trajectory). Time is the sole system value the
 		// matcher carries per matched event; Ip/User are Playbill-only and EntryId is a
 		// Program-level property, so none is a valid cross-seek symbol.
+		// Beyond SeekName.@OccurredAt, 'SeekName.@name' reads the argument 'name' of the entry
+		// that opened that EARLIER Seek's node (the same entry SeekName.@OccurredAt reads), and a
+		// plain '@name' reads the argument 'name' of the entry being matched. Both read the
+		// frozen journaled value, never the actor's live state: an entry argument is as
+		// stateless as a capture. The reserved system symbols never resolve to an argument.
 		private static readonly System.Text.RegularExpressions.Regex SeekScopedRefPattern =
-			new System.Text.RegularExpressions.Regex(@"(\w+)\.@(OccurredAt)\b", System.Text.RegularExpressions.RegexOptions.Compiled);
+			new System.Text.RegularExpressions.Regex(@"(\w+)\.@(\w+)\b", System.Text.RegularExpressions.RegexOptions.Compiled);
 
 		// Test-only switch that forces EvaluateWhere down the re-parse fallback path
 		// by suppressing population of engine.CachedWhereProgram. Used by parity and
@@ -2278,13 +2619,25 @@ namespace Puppeteer.EventSourcing.Follower
 			foreach (var engine in reactionEngines)
 			{
 				seekNames.Add(engine.PatternDescription);
+				engine.ResetEntryArguments();
 			}
 
-			foreach (var engine in reactionEngines)
+			// The captures bound by Seeks 0..k: a Where of Seek k reads them by name, so a name
+			// among them is a capture, never an entry argument.
+			var capturesSoFar = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			if (forEachSpec != null)
 			{
+				foreach (var tupleVar in forEachSpec.TupleVars) capturesSoFar.Add(tupleVar);
+			}
+
+			for (int engineIndex = 0; engineIndex < reactionEngines.Count; engineIndex++)
+			{
+				var engine = reactionEngines[engineIndex];
+				engine.CollectCaptureNames(capturesSoFar);
 				if (!engine.HasWhere) continue;
 
-				// Pre-process: rewrite patterns like 'Compra.@Now' -> '_seek_Compra_Now' and record the mapping.
+				// Pre-process: rewrite patterns like 'Compra.@OccurredAt' -> '_seek_Compra_OccurredAt'
+				// and 'Start.@len' -> '_seek_Start_len', and record the mapping.
 				var refs = new Dictionary<string, (string seekName, string symbolName)>();
 				string normalized = SeekScopedRefPattern.Replace(engine.WhereExpression, match =>
 				{
@@ -2296,6 +2649,17 @@ namespace Puppeteer.EventSourcing.Follower
 						// interprets it as a member access and reports the natural error (member not found).
 						return match.Value;
 					}
+					bool isOccurredAt = string.Equals(symbol, "OccurredAt", StringComparison.OrdinalIgnoreCase);
+					if (!isOccurredAt)
+					{
+						if (ReactionEngine.ReservedSystemSymbols.Contains(symbol))
+						{
+							// '@Now', '@User', '@Ip' and '@EntryId' are no entry argument; left as
+							// written, the DSL rejects them as symbols out of a Where's scope.
+							return match.Value;
+						}
+						RetainScopedEntryArgument(engine, engineIndex, seek, symbol);
+					}
 					string placeholder = "_seek_" + seek + "_" + symbol;
 					refs[placeholder] = (seek, symbol);
 					return placeholder;
@@ -2303,6 +2667,15 @@ namespace Puppeteer.EventSourcing.Follower
 
 				engine.NormalizedWhereExpression = normalized;
 				engine.SeekScopedRefs = refs.Count > 0 ? refs : null;
+
+				var entryArgumentNames = new List<string>();
+				foreach (string name in ParameterSigilNames(normalized))
+				{
+					if (ReactionEngine.ReservedSystemSymbols.Contains(name)) continue;
+					if (capturesSoFar.Contains(name)) continue;
+					if (!entryArgumentNames.Contains(name, StringComparer.OrdinalIgnoreCase)) entryArgumentNames.Add(name);
+				}
+				engine.SetEntryArgumentNames(entryArgumentNames);
 
 				string wrappedScript = "Check(" + normalized + ") Error '__where_failed__';";
 
@@ -2319,6 +2692,17 @@ namespace Puppeteer.EventSourcing.Follower
 					{
 						ParsersPool.Return(parser);
 					}
+
+					var bareNames = new List<string>();
+					foreach (var id in program.Collect<Id>())
+					{
+						string name = id.Name.TrimStart('@');
+						if (name.Length == 0 || name.StartsWith("_seek_", StringComparison.Ordinal)) continue;
+						if (entryArgumentNames.Contains(name, StringComparer.OrdinalIgnoreCase)) continue;
+						if (!bareNames.Contains(name, StringComparer.OrdinalIgnoreCase)) bareNames.Add(name);
+					}
+					engine.SetBareWhereNames(bareNames);
+
 					// Where compilation: cache the parsed Program. SolveReferences + Compile
 					// are deferred to the first per-event invocation (lazy JIT) because the
 					// concrete parameter types are not known until a Pattern produces a
@@ -2337,6 +2721,228 @@ namespace Puppeteer.EventSourcing.Follower
 					throw new LanguageException($"Error parsing the Where expression of Seek '{engine.PatternDescription}': {ex.Message}");
 				}
 			}
+
+			ClassifyBodyEntryArguments(capturesSoFar, seekNames);
+
+			foreach (var engine in reactionEngines)
+			{
+				engine.SealRequiredEntryArguments();
+			}
+		}
+
+		// Entry arguments in the action's BODY (Causation.Continue, Program.Emit with its `when:`
+		// check, Outbox.Emit payload). The body runs when the trajectory completes, so:
+		//   '@name'          reads the argument 'name' of the entry that opened the CLOSING
+		//                    Seek's node (for a plain or One() closing Seek, the closing entry);
+		//   'SeekName.@name' reads the argument of the entry that opened that Seek's node.
+		// Both bind as a parameter of the body under a name of their own, with the Where's rules:
+		// a capture of the trajectory wins, the reserved system symbols never resolve to an
+		// argument, an Out argument is refused, and the Seek whose entry is read admits only an
+		// Action that declares the name. A '@name' the body assigns or declares, or that names an
+		// actor variable when the Reaction executes, keeps its meaning.
+		private List<(string parameterName, string seekName, string argumentName)> bodyEntryArguments;
+		private string bodyScriptForCmd;
+		private string bodyScriptForChk;
+		private string bodyOutboxPayloadTemplate;
+
+		internal List<(string parameterName, string seekName, string argumentName)> BodyEntryArguments => bodyEntryArguments;
+
+		// What the closing entry of the match being acted on declares, for the body's diagnostics.
+		// Set by the matcher around the action, null otherwise.
+		internal Parameters ClosingEntryArguments { get; set; }
+
+		private string ScriptForCmdToRun => bodyScriptForCmd ?? scriptForCmd;
+		private string ScriptForChkToRun => bodyScriptForChk ?? scriptForChk;
+
+		private static readonly System.Text.RegularExpressions.Regex BodyDeclarationPattern =
+			new System.Text.RegularExpressions.Regex(@"\b(?:var|keep)\s+@?(\w+)", System.Text.RegularExpressions.RegexOptions.Compiled);
+		private static readonly System.Text.RegularExpressions.Regex BodyAssignmentPattern =
+			new System.Text.RegularExpressions.Regex(@"(?<![\w.])@?(\w+)\s*=(?!=)", System.Text.RegularExpressions.RegexOptions.Compiled);
+		private static readonly System.Text.RegularExpressions.Regex StringLiteralPattern =
+			new System.Text.RegularExpressions.Regex(@"'[^']*'|""[^""]*""", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+		private void ClassifyBodyEntryArguments(HashSet<string> captures, HashSet<string> seekNames)
+		{
+			bodyEntryArguments = null;
+			bodyScriptForCmd = null;
+			bodyScriptForChk = null;
+			bodyOutboxPayloadTemplate = null;
+			if (reactionEngines.Count == 0) return;
+
+			var bodies = new List<string>();
+			switch (actionType)
+			{
+				case ReactionActionType.Program:
+				case ReactionActionType.Causation:
+					if (!string.IsNullOrEmpty(scriptForCmd)) bodies.Add(scriptForCmd);
+					if (actionType == ReactionActionType.Program && !string.IsNullOrEmpty(scriptForChk)) bodies.Add(scriptForChk);
+					break;
+				case ReactionActionType.Outbox:
+					if (!string.IsNullOrEmpty(outboxPayloadTemplate)) bodies.Add(outboxPayloadTemplate);
+					break;
+			}
+			if (bodies.Count == 0) return;
+
+			ReactionEngine closing = reactionEngines[reactionEngines.Count - 1];
+			closing.KeepEntryArguments();
+
+			var declaredByBody = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			foreach (string body in bodies)
+			{
+				string withoutLiterals = StringLiteralPattern.Replace(body, string.Empty);
+				foreach (System.Text.RegularExpressions.Match m in BodyDeclarationPattern.Matches(withoutLiterals)) declaredByBody.Add(m.Groups[1].Value);
+				foreach (System.Text.RegularExpressions.Match m in BodyAssignmentPattern.Matches(withoutLiterals)) declaredByBody.Add(m.Groups[1].Value);
+			}
+
+			var found = new List<(string parameterName, string seekName, string argumentName)>();
+			string Normalize(string body)
+			{
+				if (string.IsNullOrEmpty(body)) return null;
+				string normalized = SeekScopedRefPattern.Replace(body, match =>
+				{
+					string seek = match.Groups[1].Value;
+					string symbol = match.Groups[2].Value;
+					if (!seekNames.Contains(seek) || ReactionEngine.ReservedSystemSymbols.Contains(symbol)) return match.Value;
+
+					ReactionEngine source = reactionEngines.First(e => string.Equals(e.PatternDescription, seek, StringComparison.OrdinalIgnoreCase));
+					if (source.IsExact && source.ExactCount.Value == 0)
+					{
+						throw ReactionDefinitionFault.Mark(new LanguageException(
+							$"Reaction '{name}': its body reads '{seek}.@{symbol}', but Seek '{seek}' is None()/Exactly(0): it admits no entry, so it has no argument to read."));
+					}
+					source.RetainEntryArgument(symbol);
+					string placeholder = "_seek_" + seek + "_" + symbol;
+					if (!found.Any(f => string.Equals(f.parameterName, placeholder, StringComparison.OrdinalIgnoreCase)))
+						found.Add((placeholder, source.PatternDescription, symbol));
+					return "@" + placeholder;
+				});
+
+				foreach (string argument in ParameterSigilNames(StringLiteralPattern.Replace(normalized, string.Empty)))
+				{
+					if (argument.StartsWith("_seek_", StringComparison.Ordinal)) continue;
+					if (ReactionEngine.ReservedSystemSymbols.Contains(argument)) continue;
+					if (captures.Contains(argument)) continue;
+					if (declaredByBody.Contains(argument)) continue;
+					if (actorHandler.SymbolTable.HasVariable(argument)) continue;
+					if (found.Any(f => string.Equals(f.parameterName, argument, StringComparison.OrdinalIgnoreCase))) continue;
+
+					closing.RetainEntryArgument(argument);
+					found.Add((argument, null, argument));
+				}
+				return string.Equals(normalized, body, StringComparison.Ordinal) ? null : normalized;
+			}
+
+			if (actionType == ReactionActionType.Outbox)
+			{
+				bodyOutboxPayloadTemplate = Normalize(outboxPayloadTemplate);
+			}
+			else
+			{
+				bodyScriptForCmd = Normalize(scriptForCmd);
+				if (actionType == ReactionActionType.Program) bodyScriptForChk = Normalize(scriptForChk);
+			}
+
+			bodyEntryArguments = found.Count > 0 ? found : null;
+		}
+
+		// The arguments the closing entry declares, as the body's diagnostics name them.
+		private string DescribeClosingEntryArguments()
+		{
+			Parameters arguments = ClosingEntryArguments;
+			if (arguments == null) return "The closing entry's arguments are not known here (it is not an Action invocation).";
+			var names = new List<string>();
+			foreach (var argument in arguments)
+			{
+				if (argument.ParameterModifier == Parameter.Out) continue;
+				names.Add("@" + argument.Name);
+			}
+			return names.Count == 0
+				? "The closing entry declares no argument."
+				: "The closing entry declares: " + string.Join(", ", names) + ".";
+		}
+
+		// 'SeekName.@name' in the Where of Seek 'reader' reads an argument of the entry that opened
+		// an EARLIER Seek of the same trajectory. That Seek then keeps its entry's arguments on its
+		// node and admits only an entry whose Action declares 'name'.
+		private void RetainScopedEntryArgument(ReactionEngine reader, int readerIndex, string seekName, string name)
+		{
+			int sourceIndex = reactionEngines.FindIndex(e => string.Equals(e.PatternDescription, seekName, StringComparison.OrdinalIgnoreCase));
+			if (sourceIndex >= readerIndex)
+			{
+				throw ReactionDefinitionFault.Mark(new LanguageException(
+					$"The Where of Seek '{reader.PatternDescription}' reads '{seekName}.@{name}', but Seek '{seekName}' is not an earlier Seek of the trajectory. Read the matched entry's own argument as '@{name}'; 'SeekName.@{name}' reads an earlier Seek's entry."));
+			}
+
+			ReactionEngine source = reactionEngines[sourceIndex];
+			if (source.IsExact && source.ExactCount.Value == 0)
+			{
+				throw ReactionDefinitionFault.Mark(new LanguageException(
+					$"The Where of Seek '{reader.PatternDescription}' reads '{seekName}.@{name}', but Seek '{seekName}' is None()/Exactly(0): it admits no entry, so it has no argument to read."));
+			}
+			source.RetainEntryArgument(name);
+		}
+
+		// The names a Where writes with the parameter sigil, '@name', outside string literals.
+		// 'SeekName.@name' has been rewritten into a placeholder before this runs, and a sigil
+		// right after a '.' is skipped as well: it never denotes the matched entry's argument.
+		// The lexer absorbs the sigil, so the parsed Program cannot tell '@name' from 'name';
+		// the sigil is what marks the intent to read an argument, so it is read from the text.
+		internal static List<string> ParameterSigilNames(string expression)
+		{
+			ArgumentNullException.ThrowIfNull(expression);
+
+			var names = new List<string>();
+			int i = 0;
+			while (i < expression.Length)
+			{
+				char c = expression[i];
+				if (c == '\'' || c == '"')
+				{
+					int close = expression.IndexOf(c, i + 1);
+					i = close < 0 ? expression.Length : close + 1;
+					continue;
+				}
+				if (c == '@')
+				{
+					int j = i - 1;
+					while (j >= 0 && char.IsWhiteSpace(expression[j])) j--;
+					bool afterDot = j >= 0 && expression[j] == '.';
+
+					int k = i;
+					while (k < expression.Length && expression[k] == '@') k++;
+					int nameStart = k;
+					while (k < expression.Length && (char.IsLetterOrDigit(expression[k]) || expression[k] == '_')) k++;
+					if (!afterDot && k > nameStart && !char.IsDigit(expression[nameStart]))
+					{
+						names.Add(expression.Substring(nameStart, k - nameStart));
+					}
+					i = k;
+					continue;
+				}
+				i++;
+			}
+			return names;
+		}
+
+		// An entry the Seek's patterns admit but whose Action does not declare an argument the
+		// Seek reads is not admitted by the Seek (see MatchTree.AdmitsEntryArguments). That is a
+		// property of the Action's signature, so it is reported once per Seek and ActionId,
+		// naming the argument and what the Action does declare: a misspelled '@name' surfaces here.
+		private HashSet<(ReactionEngine, int)> reportedUndeclaredEntryArguments;
+
+		internal void ReportUndeclaredEntryArgument(ReactionEngine engine, int actionId, string name)
+		{
+			ArgumentNullException.ThrowIfNull(engine);
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(name);
+
+			reportedUndeclaredEntryArguments ??= new HashSet<(ReactionEngine, int)>();
+			if (!reportedUndeclaredEntryArguments.Add((engine, actionId))) return;
+
+			HashSet<string> declared = GetDeclaredParameterNames(actionId);
+			string declaredText = declared == null || declared.Count == 0 ? "none" : string.Join(", ", declared.Select(d => "@" + d));
+			actorHandler?.Logger?.Debug(
+				$"[Reaction '{Name}'] Seek '{engine.PatternDescription}' does not admit the entries of ActionId={actionId}: it reads the entry argument '@{name}', " +
+				$"and that Action declares no argument '{name}' (it declares: {declaredText}).");
 		}
 
 		private void UpdateSymbolTable(string script)
@@ -2401,53 +3007,17 @@ namespace Puppeteer.EventSourcing.Follower
 			}
 		}
 
-		private void OnRehydrationCompleted()
-		{
-			// COMMIT 2A: Checkpoint saving removed from here
-			// Checkpoints are now saved per-match in MatchTree.SaveMatchCheckpoint()
-			// This ensures atomicity guarantee: checkpoint is saved BEFORE executing action
-
-			// COMMIT 3B: mark events as elided / materialized when the
-			// Metadata plane is active. Elided events are redundant and
-			// can be skipped in future rehydrations; materialized events
-			// have been declared deliverable to an external destination.
-			// SOUNDNESS: only events that complete a detected pattern
-			// are marked. Safety net: if a replay batch skipped the
-			// per-match ExecuteAction (because rehydration ended before
-			// all matches flushed), the leftover EventIds are flushed
-			// here at close.
-			if (reactionAction != null && reactionAction.ActionType == ReactionActionType.Metadata && reactionId > 0)
-			{
-				if (reactionAction.EventIdsToSkip.Count > 0)
-				{
-					var diaryStorage = DiaryStorage;
-					long[] eventIds = reactionAction.EventIdsToSkip.ToArray();
-
-					switch (metadataKind)
-					{
-						case MetadataKind.Elide:
-							diaryStorage.EventElisionStorage.MarkEventsAsElided(eventIds, (int)reactionId, DateTime.Now);
-							System.Diagnostics.Debug.WriteLine($"[OnRehydrationCompleted] Marked {eventIds.Length} events as elided for reactionId={reactionId}");
-							break;
-
-						case MetadataKind.Materialize:
-							if (!string.IsNullOrWhiteSpace(materializeDestination))
-							{
-								diaryStorage.EventMaterializationStorage.MarkEventsAsMaterialized(eventIds, (int)reactionId, materializeDestination, DateTime.Now);
-								System.Diagnostics.Debug.WriteLine($"[OnRehydrationCompleted] Marked {eventIds.Length} events as materialized to '{materializeDestination}' for reactionId={reactionId}");
-							}
-							break;
-					}
-				}
-			}
-		}
-
 		private void ClearProgramCache()
 		{
 			if (cachedPrograms != null)
 			{
 				cachedPrograms.Clear();
 				cachedPrograms = null;
+			}
+			if (actionShapes != null)
+			{
+				actionShapes.Clear();
+				actionShapes = null;
 			}
 		}
 
@@ -2476,7 +3046,11 @@ namespace Puppeteer.EventSourcing.Follower
 			switch (eventData)
 			{
 				case ScriptEventData scriptData:
-					return scriptData.Script;
+					// Rule 1 held at the point that PRODUCES the input, not only at the point
+					// that consumes it: a pure-domain reaction never obtains script text from a
+					// Script entry, so a future caller reaching here by another path inherits
+					// the rule instead of having to remember it.
+					return IsScriptEntryOutsideThisReactionsPlane(eventData) ? null : scriptData.Script;
 
 				case ActionEventData actionData:
 					// Check whether the ActionId exists in the compiled-actions cache.
@@ -2647,26 +3221,132 @@ namespace Puppeteer.EventSourcing.Follower
 				return 0L;
 
 			mask = ComputeSeekMask(entry.Script);
+
+			// A Seek that reads entry arguments admits only an Action that declares them: also
+			// a property of the Action's signature, so it narrows the same memoized mask.
+			for (int k = 0; k < reactionEngines.Count; k++)
+			{
+				long bit = 1L << k;
+				if ((mask & bit) == 0) continue;
+				ReactionEngine engine = reactionEngines[k];
+				if (engine.RequiredEntryArguments == null) continue;
+
+				HashSet<string> declared = GetDeclaredParameterNames(actionId);
+				if (engine.DeclaresRequiredEntryArguments(declared)) continue;
+
+				mask &= ~bit;
+				string missing = engine.RequiredEntryArguments.First(name => declared == null || !declared.Contains(name));
+				ReportUndeclaredEntryArgument(engine, actionId, missing);
+			}
+
 			actionIdSeekMask[actionId] = mask;
 			return mask;
 		}
 
-		// Push-loop resilience: a single event whose match throws must NOT permanently
-		// kill a live Cue/Job push loop (ReplayEvent has no internal catch, and it
-		// advances lastProcessedEntryId only after the match, so an uncaught throw both
-		// faults the loop Task and leaves the cursor behind — the event becomes a poison
-		// that re-throws on every restart). The push loop calls this on a faulted event:
-		// it records the fault and advances the cursor past the entry so the loop stays
-		// alive and keeps making progress on later events.
-		internal void OnPushEventFaulted(long entryId, Exception ex)
+		// What a Reaction does with an entry whose processing faults (its matching, or the
+		// Program / Continue a match runs). There is no retry in either mode: the engine does
+		// not guess whether running it again would be right.
+		//
+		// Cue: report and continue. A Cue is live; one poison entry must not stall every
+		// entry after it, nor fail the command that journaled it (that act is already
+		// committed). The cursor advances past the entry, the effect it would have caused
+		// (a tell, an emit) is lost, and the report names the entry so an operator can
+		// compensate by hand.
+		//
+		// Job that elides (Metadata.Elide): report and continue, like a Cue. Each elision is
+		// its own transaction, so an entry whose processing faulted is simply not elided: the
+		// journal stays exactly as coherent as if the pattern had not matched there. A retry
+		// would gain nothing either, since a deterministic fault reproduces on the same entry.
+		// A fault in the Reaction's definition (ReactionDefinitionFault) is not the entry's,
+		// so it stops this Job as it stops any other.
+		//
+		// Any other Job: report loudly and stop. Its action has an effect (an emit, a tell)
+		// that skipping would lose, and a Job's position is a promise that everything before
+		// it was processed. The checkpoint stays before the faulted entry
+		// (MatchTree.ConsumesFaultedMatch, and the frontier is persisted only by a pass that
+		// completes), so once the cause is fixed and the Job executed again it resumes AT that
+		// entry. The stop throws out of Execute, naming the Reaction, the entry and the Action.
+		//
+		// The report goes to the actor's IPuppeteerLogger, which is the console logger unless
+		// the host installed another one, so it is delivered with or without a host logger.
+		private bool ContinuesPastFaultedEntry =>
+			mode == ReactionMode.Cue
+			|| (actionType == ReactionActionType.Metadata && metadataKind == MetadataKind.Elide);
+
+		// The actor this Reaction acts on stopped serving after a journal write failed. What
+		// it refuses from then on is not the entry's fault, and its effect has not happened.
+		internal bool ActorStopped => actorHandler.IsStopped;
+
+		internal void OnEventFaulted(long entryId, int actionId, Exception ex)
 		{
-			IPuppeteerLogger logger = actorHandler?.Logger;
-			if (logger != null)
+			ArgumentNullException.ThrowIfNull(ex);
+
+			Exception cause = Misfire.Unwrap(ex);
+			string causeText = $"{cause.GetType().FullName ?? cause.GetType().Name}: {cause.Message}";
+
+			// Neither policy below applies to an entry the stopped actor refused: skipping it
+			// would lose an effect that a crash at the same instant would not lose. The
+			// position stays before the entry and the read stops here, so the Reaction of the
+			// rebuilt actor resumes AT it, as after a restart.
+			if (ActorStopped)
 			{
-				logger.Error($"[Reaction '{Name}'] push event EntryId={entryId} faulted during matching; skipping it to keep the reaction live.", ex);
+				ReportFault(
+					$"[Reaction '{Name}'] stopped at EntryId={entryId} (ActionId={actionId}): its actor stopped serving after a journal write failed. " +
+					"Its position stays before this entry; the Reaction of the rebuilt actor resumes from it.", cause);
+				throw actorHandler.StoppedRefusal();
 			}
-			System.Diagnostics.Debug.WriteLine($"[Reaction '{Name}'] push event EntryId={entryId} faulted during matching: {ex.Message}");
-			if (entryId > lastProcessedEntryId) lastProcessedEntryId = entryId;
+
+			// A definition fault reproduces on every entry, so an eliding Job does not continue
+			// past it: that would leave the whole journal unelided behind a stream of reports.
+			// A Cue still does, because a live Cue never stops.
+			bool continues = mode == ReactionMode.Cue
+				|| (ContinuesPastFaultedEntry && !ReactionDefinitionFault.Is(ex));
+
+			if (continues)
+			{
+				if (entryId > lastProcessedEntryId) lastProcessedEntryId = entryId;
+
+				string consequence = mode == ReactionMode.Cue
+					? "whatever it would have done for this entry did not happen"
+					: "the entry is left as it is in the journal (not elided)";
+				ReportFault(
+					$"[Reaction '{Name}'] skipped EntryId={entryId} (ActionId={actionId}): {causeText}. " +
+					$"The {mode} continues past it; {consequence}, and it is not retried.", cause);
+				return;
+			}
+
+			string stop =
+				$"Reaction '{Name}' stopped at EntryId={entryId} (ActionId={actionId}): {causeText}. " +
+				"Its checkpoint stays before this entry: fix the cause and execute the Reaction again to resume from it.";
+
+			ReportFault($"[Reaction '{Name}'] {stop}", cause);
+			try
+			{
+				Console.Error.WriteLine($"[Puppeteer REACTION STOPPED] {stop}");
+			}
+			catch (Exception)
+			{
+				// The console may be unavailable on the host; the logger already has the report.
+			}
+
+			// A pattern-authoring error keeps its type, so a caller that tells an authoring
+			// mistake from a data fault still can; its message gains the stop's coordinates.
+			if (cause is PatternCaptureException) throw new PatternCaptureException(stop);
+			throw new LanguageException(stop);
+		}
+
+		// Reporting is part of handling the fault, never a second fault: a logger that throws
+		// must not turn a reported skip into a dead loop.
+		private void ReportFault(string message, Exception cause)
+		{
+			try
+			{
+				actorHandler.Logger.Error(message, cause);
+			}
+			catch (Exception)
+			{
+				System.Diagnostics.Debug.WriteLine(message);
+			}
 		}
 
 		void DB.IActorEventJournalClient.ReplayEvent(DB.EventData eventData)
@@ -2674,9 +3354,9 @@ namespace Puppeteer.EventSourcing.Follower
 			ReplayEvent(eventData);
 		}
 
+		// Reads are driven through ActorReactions, whose EndJournalReplay ends the pass.
 		void DB.IActorEventJournalClient.EndJournalReplay(bool forcedToEnd)
 		{
-			OnRehydrationCompleted();
 		}
 
 		long DB.IActorEventJournalClient.GetLastProcessedEntryId(int followerId)

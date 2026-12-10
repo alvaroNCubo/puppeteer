@@ -59,6 +59,10 @@ namespace Puppeteer.EventSourcing.Follower
 		// (Engine.PatternDescription) is in this set.
 		internal string[] ElideTargetSeeks { get; set; }
 
+		// Many().ExceptLast(): the target Seek's members are elided at the end of each
+		// pass, all but the latest of each bucket, instead of on a complete match.
+		internal bool ElideExceptLast { get; set; }
+
 		// True when ActionType == Program and a `when:` check script is
 		// configured. The executor runs CheckScript via PerformChk before
 		// running Script via PerformEmit; if the check fails, the emit is
@@ -80,6 +84,7 @@ namespace Puppeteer.EventSourcing.Follower
 			Script = null;
 			CheckScript = null;
 			ElideTargetSeeks = null;
+			ElideExceptLast = false;
 			EventIdsToSkip.Clear();
 		}
 	}

@@ -9,14 +9,9 @@ namespace Puppeteer.EventSourcing.Follower
 	internal class PatternParser
 	{
 		private readonly Lexer lexer;
-		private static readonly NumberFormatInfo customFormat;
-
-		static PatternParser()
-		{
-			CultureInfo original = CultureInfo.GetCultureInfo("en-US");
-			customFormat = (NumberFormatInfo)original.NumberFormat.Clone();
-			customFormat.NumberDecimalSeparator = ".";
-		}
+		// A pattern reads the same numeric literal the Parser reads, so it reads it
+		// through the same invariant form -- see Parser's static constructor.
+		private static readonly NumberFormatInfo customFormat = CultureInfo.InvariantCulture.NumberFormat;
 
 		internal PatternParser()
 		{
@@ -223,18 +218,21 @@ namespace Puppeteer.EventSourcing.Follower
 		// <expression> ::= <assignment> | <instance-access> | <type-access> | <constructor-call> | <tell-pattern>
 		private ExpressionNode ParseExpression()
 		{
-			// Detect 'expose' patterns: expose expression alias;
-			if (lexer.CurrentToken.Type == TokenType.expose)
-			{
-				return ParseExpose();
-			}
 			// Plan 7 (b) of the Tell primitive roadmap: tell-shaped patterns
 			// parsed before bracket / id / variable forms. The `tell` keyword
 			// (TokenType.tell) was added in Plan 1; the parser only recognises
 			// it here, in the pattern grammar entry point.
-			else if (lexer.CurrentToken.Type == TokenType.tell)
+			if (lexer.CurrentToken.Type == TokenType.tell)
 			{
 				return ParseTellPattern();
+			}
+			else if (lexer.CurrentToken.Type == TokenType.delivered)
+			{
+				return ParseDeliveredPattern();
+			}
+			else if (lexer.CurrentToken.Type == TokenType.undelivered)
+			{
+				return ParseUndeliveredPattern();
 			}
 			// Detect assignments that start with $variable or _
 			else if (lexer.CurrentToken.Type == TokenType.variable || lexer.CurrentToken.Type == TokenType.wildcard)
@@ -250,6 +248,14 @@ namespace Puppeteer.EventSourcing.Follower
 			{
 				// Could be an assignment (id = ...) or a constructor (id(...)).
 				string identifier = ParseIdentifier();
+
+				// `keep <name> = ...;` matches only the `keep` that declares a slot of puppet
+				// memory. 'keep' is contextual: followed by '=' or '(' it is a name.
+				if (string.Equals(identifier, "keep", StringComparison.OrdinalIgnoreCase)
+					&& (lexer.CurrentToken.Type == TokenType.id || lexer.CurrentToken.Type == TokenType.variable || lexer.CurrentToken.Type == TokenType.wildcard))
+				{
+					return ParseKeepAssignment();
+				}
 
 				if (lexer.CurrentToken.Type == TokenType.assign)
 				{
@@ -326,50 +332,61 @@ namespace Puppeteer.EventSourcing.Follower
 		// Parse tell-shaped patterns, mirroring the assertive DSL. Two forms:
 		//
 		//   tell <Message> [with <withParams>] to <Addressee>[(<instanceParam>)] [once <onceParam>]
-		//   tell ack <ackIdParam> [from <Addressee>[(<instanceParam>)]]
+		//   delivered <idParam> [to <Addressee>[(<instanceParam>)]]
+		//   undelivered <idParam> [to <Addressee>]
 		//
 		// Each <param> can be a wildcard (_), a variable bind ($name), a literal, or
 		// a typed variant. The addressee is a logical role; the transport is never
 		// named in a pattern (it is not in the journal to match against).
+		// `delivered <idParam> to <Addressee>[(<instanceParam>)]` -- the origin's record
+		// that what it said reached whom it addressed.
+		private ExpressionNode ParseDeliveredPattern()
+		{
+			lexer.Accept(TokenType.delivered);
+			ParameterNode ackIdParameter = ParseParameter();
+
+			ParameterNode toAddressee = null;
+			ParameterNode toInstanceParameter = null;
+			if (lexer.CurrentToken.Type == TokenType.id
+				&& lexer.CurrentLexeme().SequenceEqual("to".AsSpan()))
+			{
+				lexer.Accept(TokenType.id); // consume 'to'
+				toAddressee = ParseNamePosition("the addressee in 'delivered ... to <Addressee>'");
+				if (lexer.CurrentToken.Type == TokenType.lParen)
+				{
+					lexer.Accept(TokenType.lParen);
+					toInstanceParameter = ParseParameter();
+					lexer.Accept(TokenType.rParen);
+				}
+			}
+
+			return new DeliveredPatternNode(ackIdParameter, toAddressee, toInstanceParameter);
+		}
+
+		// `undelivered <idParam> [to <Addressee>]` -- the exact negation. The hearer never
+		// says this: it is the sender reporting its own experience, in its own journal.
+		private ExpressionNode ParseUndeliveredPattern()
+		{
+			lexer.Accept(TokenType.undelivered);
+			ParameterNode envelopeIdParameter = ParseParameter();
+
+			ParameterNode unackAddressee = null;
+			if (lexer.CurrentToken.Type == TokenType.id
+				&& lexer.CurrentLexeme().SequenceEqual("to".AsSpan()))
+			{
+				lexer.Accept(TokenType.id); // consume 'to'
+				unackAddressee = ParseNamePosition("the addressee in 'undelivered ... to <Addressee>'");
+			}
+
+			return new UndeliveredPatternNode(envelopeIdParameter, unackAddressee);
+		}
+
 		private ExpressionNode ParseTellPattern()
 		{
 			lexer.Accept(TokenType.tell);
 
-			// `tell ack ...` form: contextual `ack` keyword, recognised by lexeme.
-			if (lexer.CurrentToken.Type == TokenType.id
-				&& lexer.CurrentLexeme().SequenceEqual("ack".AsSpan()))
-			{
-				lexer.Accept(TokenType.id); // consume 'ack'
-				ParameterNode ackIdParameter = ParseParameter();
-
-				string fromAddressee = null;
-				ParameterNode fromInstanceParameter = null;
-				if (lexer.CurrentToken.Type == TokenType.id
-					&& lexer.CurrentLexeme().SequenceEqual("from".AsSpan()))
-				{
-					lexer.Accept(TokenType.id); // consume 'from'
-					if (lexer.CurrentToken.Type != TokenType.id)
-					{
-						throw new LanguageException($"Expected an addressee role identifier after 'from' in 'tell ack ... from <Addressee>', but found '{lexer.CurrentLexeme()}'.");
-					}
-					fromAddressee = ParseIdentifier();
-					if (lexer.CurrentToken.Type == TokenType.lParen)
-					{
-						lexer.Accept(TokenType.lParen);
-						fromInstanceParameter = ParseParameter();
-						lexer.Accept(TokenType.rParen);
-					}
-				}
-
-				return new TellAckPatternNode(ackIdParameter, fromAddressee, fromInstanceParameter);
-			}
-
 			// Assertive `tell <Message> [with <params>] to <Addressee>[(<param>)] [once <param>]` form.
-			if (lexer.CurrentToken.Type != TokenType.id)
-			{
-				throw new LanguageException($"Expected a message name or 'ack' after 'tell' in pattern, but found '{lexer.CurrentLexeme()}'.");
-			}
-			string messageName = ParseIdentifier();
+			ParameterNode messageName = ParseNamePosition("the message name after 'tell'");
 
 			List<ParameterNode> withParameters = new List<ParameterNode>();
 			if (lexer.CurrentToken.Type == TokenType.id
@@ -394,11 +411,7 @@ namespace Puppeteer.EventSourcing.Follower
 			}
 			lexer.Accept(TokenType.id); // consume 'to'
 
-			if (lexer.CurrentToken.Type != TokenType.id)
-			{
-				throw new LanguageException($"Expected an addressee role identifier after 'to' in 'tell <Message> ... to <Addressee>', but found '{lexer.CurrentLexeme()}'.");
-			}
-			string addressee = ParseIdentifier();
+			ParameterNode addressee = ParseNamePosition("the addressee in 'tell <Message> ... to <Addressee>'");
 
 			ParameterNode addresseeInstanceParameter = null;
 			if (lexer.CurrentToken.Type == TokenType.lParen)
@@ -442,6 +455,28 @@ namespace Puppeteer.EventSourcing.Follower
 			}
 
 			return ParseAssignmentAfterIdentifier(variableName);
+		}
+
+		private AssignmentNode ParseKeepAssignment()
+		{
+			string variableName;
+			if (lexer.CurrentToken.Type == TokenType.wildcard)
+			{
+				variableName = "_";
+				lexer.Accept(TokenType.wildcard);
+			}
+			else if (lexer.CurrentToken.Type == TokenType.variable)
+			{
+				variableName = lexer.CurrentLexeme().ToString();
+				lexer.Accept(TokenType.variable);
+			}
+			else
+			{
+				variableName = ParseIdentifier();
+			}
+
+			AssignmentNode assignment = ParseAssignmentAfterIdentifier(variableName);
+			return new AssignmentNode(assignment.VariableName, assignment.Value, isKeep: true);
 		}
 
 		private AssignmentNode ParseAssignmentAfterIdentifier(string variableName)
@@ -688,6 +723,34 @@ namespace Puppeteer.EventSourcing.Follower
 
 		// <parameter> ::= <typed-parameter> | <literal> | <variable> | '_'
 		// <typed-parameter> ::= <identifier> ':' <type-name> | <literal> ':' <type-name>
+		// The message-name and addressee positions. A bare word there is a NAME, so it
+		// stays a literal — ParseParameter would turn it into a free pattern that binds
+		// whatever the script happens to say, silently costing every existing pattern its
+		// selectivity. What this adds is the other two forms: $var, so a later Seek can
+		// correlate against a role captured earlier, and _ for "any".
+		private ParameterNode ParseNamePosition(string position)
+		{
+			if (lexer.CurrentToken.Type == TokenType.variable)
+			{
+				string varName = lexer.CurrentLexeme().ToString();
+				lexer.Accept(TokenType.variable);
+				return new VariableParameterNode(varName);
+			}
+
+			if (lexer.CurrentToken.Type == TokenType.wildcard)
+			{
+				lexer.Accept(TokenType.wildcard);
+				return new WildcardParameterNode();
+			}
+
+			if (lexer.CurrentToken.Type == TokenType.id)
+			{
+				return new LiteralParameterNode(ParseIdentifier(), typeof(string));
+			}
+
+			throw new LanguageException($"Expected a name, a $variable or _ for {position}, but found '{lexer.CurrentLexeme()}'.");
+		}
+
 		private ParameterNode ParseParameter()
 		{
 			// Argument that is a nested call-with-receiver: foo([_:Derived].goo($x)).
@@ -1097,43 +1160,6 @@ namespace Puppeteer.EventSourcing.Follower
 				throw new LanguageException($"Expected an identifier, but found '{lexer.CurrentLexeme()}'.");
 			}
 		}
-	// <expose> ::= 'expose' <expose-pair> (',' <expose-pair>)* ';'
-	// <expose-pair> ::= <parameter> <identifier>
-	// The statement grammar (Parser.ParseExposeStatement) accepts a comma list of pairs in a
-	// single 'expose', so the pattern grammar accepts the same list: both describe the one
-	// statement. Every pair is a conjunct, matched by the ExposeNode as a whole.
-	// Examples:
-	//   expose _:int total;      → match alias "total" with type int.
-	//   expose 100 total;        → match alias "total" with literal value 100.
-	//   expose _ total;          → match any value at alias "total".
-	//   expose $x total;         → capture the alias "total" value into $x (Step 13).
-	//   expose $x total, $y tax; → capture both aliases, both required.
-	private ExposeNode ParseExpose()
-	{
-		lexer.Accept(TokenType.expose);
-
-		List<ExposePairNode> pairs = new List<ExposePairNode>();
-		pairs.Add(ParseExposePair());
-
-		while (lexer.CurrentToken.Type == TokenType.comma)
-		{
-			lexer.Accept(TokenType.comma);
-			pairs.Add(ParseExposePair());
-		}
-
-		lexer.Accept(TokenType.semicolon);
-
-		return new ExposeNode(pairs);
-	}
-
-	private ExposePairNode ParseExposePair()
-	{
-		ParameterNode expression = ParseParameter();
-
-		string alias = ParseIdentifier();
-
-		return new ExposePairNode(expression, alias);
-	}
 }
 }
 

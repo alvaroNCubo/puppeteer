@@ -114,6 +114,12 @@ namespace Puppeteer.EventSourcing.Follower
 		internal List<long> AccumulatedEventIds { get; set; }
 		internal int AccumulatedCount { get; set; }
 
+		// The bucket a Many node is for: the values of its Seek's pattern variables ('$x'),
+		// rendered as one key. A reused pattern variable is one logical variable, so the
+		// members of one Many trajectory agree on every '$x' its Seek binds; a Seek that binds
+		// none keeps a single bucket under its parent (empty key). null on non-Many nodes.
+		internal string ManyKey { get; set; }
+
 		// I.time: temporal anchor of the last accumulated event. For TimeSpan windows,
 		// the window slides with the recent activity of the Many parent, just as the
 		// EntryId anchor slides with AccumulatedEventIds.Last().
@@ -159,6 +165,11 @@ namespace Puppeteer.EventSourcing.Follower
 		internal List<long> SettleEventIds { get; set; }
 		internal Dictionary<int, long> SettleCheckpoint { get; set; }
 
+		// The journaled invocation arguments of the entry that opened this node (the same entry
+		// whose OccurredAt the node records). Kept only when a later Seek's Where reads them as
+		// 'SeekName.@name'; null otherwise, and on a node restored from a coverage snapshot.
+		internal Parameters EntryArguments { get; set; }
+
 		internal MatchNode()
 		{
 			Children = new List<MatchNode>();
@@ -177,6 +188,7 @@ namespace Puppeteer.EventSourcing.Follower
 			LastExpansionAttemptEntryId = 0;
 			AccumulatedEventIds = null;
 			AccumulatedCount = 0;
+			ManyKey = null;
 			LastAccumulatedOccurredAt = default;
 			IsAdvanceable = true;
 			RemainingObligations = null;
@@ -184,6 +196,7 @@ namespace Puppeteer.EventSourcing.Follower
 			SettleAnchorOccurredAt = default;
 			SettleEventIds = null;
 			SettleCheckpoint = null;
+			EntryArguments = null;
 		}
 
 		internal void AccumulateEventId(long entryId, DateTime occurredAt)
@@ -259,6 +272,15 @@ namespace Puppeteer.EventSourcing.Follower
 		private readonly List<MatchNode> _nodesAtDepthBuffer = new List<MatchNode>();
 		private readonly List<MatchNode> _staleNodesBuffer = new List<MatchNode>();
 
+		// Many buckets by (parent, Seek, key of its pattern variables). An index rather than
+		// a scan of the parent's children, because a Seek that groups by a variable keeps
+		// one bucket per distinct value and a scan would make every match O(buckets).
+		// Maintained where a Many node is created and in PruneNode, its sole remover.
+		private readonly Dictionary<ManyBucketId, MatchNode> manyBuckets = new Dictionary<ManyBucketId, MatchNode>();
+		private readonly Dictionary<ReactionEngine, string[]> manyKeyNames = new Dictionary<ReactionEngine, string[]>();
+
+		private readonly record struct ManyBucketId(MatchNode Parent, ReactionEngine Engine, string Key);
+
 		internal MatchTree(ActorHandler actorHandler, ReactionAction reactionAction, HydrationMode hydrationMode, int untilSeekIndex, CheckpointVector checkpointVector = null, DB.DiaryStorage diaryStorage = null, long reactionId = 0, int poolSize = 1024, int maxDepth = 100, int staleNodeThreshold = 1000, ForEachSpec forEachSpec = null)
 		{
 			ArgumentNullException.ThrowIfNull(actorHandler);
@@ -289,6 +311,13 @@ namespace Puppeteer.EventSourcing.Follower
 
 		// Router support: number of open cursors currently sitting at `depth`. Out-of-range
 		// depths report 0 (nothing to expand there). See openNodesAtDepth.
+		// What a match whose action faults does to the per-seek checkpoint. A Cue reports the
+		// fault and continues past the entry, so the match is consumed and the checkpoint moves
+		// as if the action had run (a restart does not run it again). A Job stops at the fault,
+		// so the checkpoint stays before the match and the resume reads its entry again. Set by
+		// the Reaction from its mode.
+		internal bool ConsumesFaultedMatch { get; set; }
+
 		internal long OpenNodesAtDepth(int depth)
 		{
 			if (depth < 0 || depth >= openNodesAtDepth.Length) return 0;
@@ -532,7 +561,7 @@ namespace Puppeteer.EventSourcing.Follower
 					for (int i = 0; i < engine.Patterns.Count; i++)
 					{
 						var pattern = engine.Patterns[i];
-						bool matched = pattern.Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical, eventData.ExposeData);
+						bool matched = pattern.Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical);
 						if (!matched)
 						{
 							allMatched = false;
@@ -557,6 +586,7 @@ namespace Puppeteer.EventSourcing.Follower
 						child.EntryId = eventData.EntryId;
 						child.OccurredAt = eventData.OccurredAt;
 						child.CapturedParams = parameters;
+						RetainEntryArguments(child, engine, symbolTable);
 						bagHandled = true; // child owns the bag now; its lifecycle is PruneNode's
 						child.Engine = engine;
 						child.CurrentDepth = level;
@@ -637,7 +667,7 @@ namespace Puppeteer.EventSourcing.Follower
 				for (int i = 0; i < engine.Patterns.Count; i++)
 				{
 					var pattern = engine.Patterns[i];
-					bool matched = pattern.Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical, eventData.ExposeData);
+					bool matched = pattern.Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical);
 					if (!matched)
 					{
 						allMatched = false;
@@ -663,6 +693,7 @@ namespace Puppeteer.EventSourcing.Follower
 					node.EntryId = eventData.EntryId;
 					node.OccurredAt = eventData.OccurredAt;
 					node.CapturedParams = parameters;
+					RetainEntryArguments(node, engine, symbolTable);
 					bagHandled = true; // node owns the bag now; its lifecycle is PruneNode's
 					node.Engine = engine;
 					node.CurrentDepth = 0;
@@ -750,7 +781,7 @@ namespace Puppeteer.EventSourcing.Follower
 				bool allMatched = true;
 				for (int i = 0; i < engine.Patterns.Count; i++)
 				{
-					if (!engine.Patterns[i].Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical, eventData.ExposeData))
+					if (!engine.Patterns[i].Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical))
 					{
 						allMatched = false;
 						break;
@@ -801,9 +832,17 @@ namespace Puppeteer.EventSourcing.Follower
 					}
 				}
 
-				// Find existing Many node for this (parent, engine) pair. For level=0
-				// (parent==null), scope is the roots list.
-				MatchNode existing = FindManyNode(parent, engine);
+				// Find the existing Many bucket for this (parent, engine, key). For level=0
+				// (parent==null), scope is the roots list. A coverage leg keeps one bucket:
+				// its ForEach tuple variables are the obligations it discharges, which differ
+				// member to member by design, not a grouping of the trajectory.
+				string manyKey = coverage ? string.Empty : ManyBucketKey(engine, parameters);
+				MatchNode existing = FindManyNode(parent, engine, manyKey);
+
+				// Many().ExceptLast(): a member never fires the action on arrival. The
+				// bucket only accumulates; the end of the pass elides every member but the
+				// latest (ElideSupersededMembers).
+				bool firesOnMatch = !reactionAction.ElideExceptLast;
 
 				if (existing != null)
 				{
@@ -826,7 +865,7 @@ namespace Puppeteer.EventSourcing.Follower
 					// Fire once when the threshold is crossed at the final level.
 					// AtLeast(1) (default) only crosses on creation, so this path
 					// handles AtLeast(n>=2) reaching threshold via accumulation.
-					else if (isLastLevel && prevCount < threshold && existing.AccumulatedCount >= threshold)
+					else if (firesOnMatch && isLastLevel && prevCount < threshold && existing.AccumulatedCount >= threshold)
 					{
 						FireOrParkCompleteMatch(existing, existing.LastAccumulatedOccurredAt);
 					}
@@ -838,12 +877,14 @@ namespace Puppeteer.EventSourcing.Follower
 				node.EntryId = eventData.EntryId;
 				node.OccurredAt = eventData.OccurredAt;
 				node.CapturedParams = parameters;
+				RetainEntryArguments(node, engine, symbolTable);
 				bagHandled = true; // node owns the bag now; its lifecycle is PruneNode's
 				node.Engine = engine;
 				node.CurrentDepth = level;
 				node.Parent = parent;
 				node.LastExpansionAttemptEntryId = eventData.EntryId;
 				node.AccumulateEventId(eventData.EntryId, eventData.OccurredAt);
+				node.ManyKey = manyKey;
 
 				if (parent == null)
 				{
@@ -853,6 +894,7 @@ namespace Puppeteer.EventSourcing.Follower
 				{
 					parent.Children.Add(node);
 				}
+				manyBuckets[new ManyBucketId(parent, engine, manyKey)] = node;
 				CountNodeCreated(node);
 
 				// K.2: if the next engine is Exact, pre-create its placeholder.
@@ -866,7 +908,7 @@ namespace Puppeteer.EventSourcing.Follower
 						FireOrParkCompleteMatch(node, node.LastAccumulatedOccurredAt);
 					}
 				}
-				else if (isLastLevel && node.AccumulatedCount >= threshold)
+				else if (firesOnMatch && isLastLevel && node.AccumulatedCount >= threshold)
 				{
 					FireOrParkCompleteMatch(node, node.LastAccumulatedOccurredAt);
 				}
@@ -898,24 +940,142 @@ namespace Puppeteer.EventSourcing.Follower
 			return null;
 		}
 
-		private MatchNode FindManyNode(MatchNode parent, ReactionEngine engine)
+		private MatchNode FindManyNode(MatchNode parent, ReactionEngine engine, string key)
 		{
-			if (parent == null)
+			return manyBuckets.TryGetValue(new ManyBucketId(parent, engine, key), out MatchNode bucket) ? bucket : null;
+		}
+
+		// The bucket key of a Many match: the values its Seek's pattern variables took in
+		// this entry, in a fixed (name) order. Variables bound by an earlier Seek are part
+		// of the key too; the matcher already constrained them to the parent's value, so
+		// they are constant under one parent and change nothing.
+		private string ManyBucketKey(ReactionEngine engine, Parameters parameters)
+		{
+			if (!manyKeyNames.TryGetValue(engine, out string[] names))
 			{
-				foreach (var root in roots)
+				var set = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+				engine.CollectCaptureNames(set);
+				names = set.ToArray();
+				manyKeyNames[engine] = names;
+			}
+			if (names.Length == 0) return string.Empty;
+
+			object[] values = new object[names.Length];
+			for (int i = 0; i < names.Length; i++)
+			{
+				object value = parameters.ContainsParameter(names[i]) ? parameters[names[i]]?.GetValue() : null;
+				values[i] = value is System.Collections.IEnumerable sequence && value is not string ? SequenceKey(sequence) : value;
+			}
+			return ObligationKey(values);
+		}
+
+		// A captured collection groups by its elements, not by its type name, which every
+		// collection of one type shares.
+		private static string SequenceKey(System.Collections.IEnumerable sequence)
+		{
+			var sb = new System.Text.StringBuilder("[");
+			bool first = true;
+			foreach (object element in sequence)
+			{
+				if (!first) sb.Append("|,|");
+				first = false;
+				sb.Append(ObligationKey(new[] { element }));
+			}
+			return sb.Append(']').ToString();
+		}
+
+		// Many().ExceptLast(), at the end of a pass (a Job's read, a Cue's catch-up or
+		// drain). In every bucket of the single Many Seek, each member but the latest one, in
+		// journal order, is superseded, and superseded is permanent: a later member of the
+		// same key never stops being later. So each bucket writes ONE mark: its superseded
+		// members, elided, and its latest member as the key's last (MarkSupersededByLast).
+		// The last stays in the journal; the store retires it when a later last of the same
+		// key arrives, in this pass or in any later one. That is what lets the pass forget
+		// its buckets: nothing about a key is held between passes, so a Cue that runs for
+		// months keeps no state and no cursor pinned by a key that went quiet.
+		//
+		// Once every bucket is marked, the resume cursor moves to the end of the pass
+		// (passPosition): every entry up to it is accounted for in the store. A crash before
+		// that re-reads the pass, and its marks re-apply to the same result (elided entries
+		// are not read again, and a last that is already the key's last changes nothing).
+		//
+		// A mark the store refuses or fails is reported and the pass goes on with the other
+		// buckets, as an eliding Job does with a faulted entry. A refused mark (it would split
+		// an attention commitment) is deterministic, so its bucket is let go instead of being
+		// offered again every pass; a failed one stays for the next pass, and the cursor
+		// stays where it was until a pass marks everything.
+		internal void ElideSupersededMembers(long passPosition)
+		{
+			if (!reactionAction.ElideExceptLast) return;
+
+			bool persists = diaryStorage != null && reactionId > 0;
+			bool everyBucketMarked = true;
+			List<MatchNode> settled = null;
+			for (int i = 0; i < roots.Count; i++)
+			{
+				MatchNode bucket = roots[i];
+				List<long> members = bucket.AccumulatedEventIds;
+				if (bucket.Engine == null || !bucket.Engine.IsMany || members == null || members.Count == 0) continue;
+
+				long survivor = members[members.Count - 1];
+				long[] superseded = members.GetRange(0, members.Count - 1).ToArray();
+				long[] elided = superseded;
+				DateTime survivorOccurredAt = bucket.LastAccumulatedOccurredAt;
+				string key = bucket.ManyKey ?? string.Empty;
+
+				if (persists)
 				{
-					if (root.Engine == engine && root.Engine.IsMany)
-						return root;
+					try
+					{
+						EventElisionStorage elision = diaryStorage.EventElisionStorage;
+						elided = WithRetiredLast(superseded, survivor, elision.ReadLast((int)reactionId, key));
+						actorHandler.RequireElisionKeepsCommitmentsWhole(elided, elision);
+						elision.MarkSupersededByLast((int)reactionId, key, survivor, superseded, survivorOccurredAt);
+					}
+					catch (LanguageException refused)
+					{
+						bucket.Engine.Reaction.ReportSupersededElisionFault(survivor, elided, refused, retried: false);
+						(settled ??= new List<MatchNode>()).Add(bucket);
+						continue;
+					}
+					catch (Exception failed) when (!actorHandler.IsStopped)
+					{
+						bucket.Engine.Reaction.ReportSupersededElisionFault(survivor, elided, failed, retried: true);
+						everyBucketMarked = false;
+						continue;
+					}
+					if (elided.Length > 0) LabInstrumentation.OnReactionElide?.Invoke(elided, (int)reactionId);
 				}
-				return null;
+
+				if (elided.Length > 0) bucket.Engine.Reaction.RecordCompleteMatch(survivor, survivorOccurredAt, elided, bucket.CapturedParams);
+				(settled ??= new List<MatchNode>()).Add(bucket);
 			}
 
-			foreach (var child in parent.Children)
+			if (settled != null)
 			{
-				if (child.Engine == engine && child.Engine.IsMany)
-					return child;
+				foreach (MatchNode bucket in settled) PruneNode(bucket);
 			}
-			return null;
+
+			if (persists && everyBucketMarked && passPosition > 0 && !actorHandler.IsStopped)
+			{
+				SaveCheckpointNonTransactional(new Dictionary<int, long> { [0] = passPosition });
+				if (checkpointVector != null) checkpointVector[0] = passPosition;
+			}
+		}
+
+		// What a bucket's mark elides: its superseded members, plus whichever of the key's
+		// previous last and this pass's survivor is the earlier one (the store keeps the
+		// greater as the key's last).
+		private static long[] WithRetiredLast(long[] superseded, long survivor, long previousLast)
+		{
+			if (previousLast <= 0 || previousLast == survivor) return superseded;
+
+			long retired = Math.Min(previousLast, survivor);
+			long[] elided = new long[superseded.Length + 1];
+			Array.Copy(superseded, elided, superseded.Length);
+			elided[superseded.Length] = retired;
+			Array.Sort(elided);
+			return elided;
 		}
 
 		// I.entry: the anchor of a window is the parent's last active EntryId.
@@ -975,7 +1135,7 @@ namespace Puppeteer.EventSourcing.Follower
 				bool allMatched = true;
 				for (int i = 0; i < engine.Patterns.Count; i++)
 				{
-					if (!engine.Patterns[i].Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical, eventData.ExposeData))
+					if (!engine.Patterns[i].Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical))
 					{
 						allMatched = false;
 						break;
@@ -1027,6 +1187,7 @@ namespace Puppeteer.EventSourcing.Follower
 					// pattern as Many) so the chain has an identifiable anchor.
 					exactNode.EntryId = eventData.EntryId;
 					exactNode.OccurredAt = eventData.OccurredAt;
+					RetainEntryArguments(exactNode, engine, symbolTable);
 				}
 
 				if (exactHasWindow)
@@ -1358,7 +1519,7 @@ namespace Puppeteer.EventSourcing.Follower
 					for (int i = 0; i < engine.Patterns.Count; i++)
 					{
 						var pattern = engine.Patterns[i];
-						bool matched = pattern.Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical, eventData.ExposeData);
+						bool matched = pattern.Match(script, eventData.OccurredAt, parameters, symbolTable, cachedProgram, cachedProgramIsCanonical);
 						if (!matched)
 						{
 							allMatched = false;
@@ -1383,6 +1544,7 @@ namespace Puppeteer.EventSourcing.Follower
 						child.EntryId = eventData.EntryId;
 						child.OccurredAt = eventData.OccurredAt;
 						child.CapturedParams = parameters;
+						RetainEntryArguments(child, engine, symbolTable);
 						bagHandled = true; // child owns the bag now; its lifecycle is PruneNode's
 						child.Engine = engine;
 						child.CurrentDepth = level;
@@ -1552,42 +1714,13 @@ namespace Puppeteer.EventSourcing.Follower
 				return;
 			}
 
-			// Shadow Replay — S3. Skip-preview (dry-run): in a shadow with preview
-			// turned on, an Elide reaction captures the batch it would elide into
-			// Reaction.WouldSkip + records the match in Phase A, but OMITS the commit
-			// (no MarkEventsAsElidedWithCheckpoint) and does not run side-effects. It is "seeing
-			// what would be elided" without touching any Journal. WouldSkip is ONLY populated here,
-			// and this branch RETURNS before the commit — that is why a populated WouldSkip proves
-			// the dry-run ran and NOT the real elision.
-			if (reactionAction.ActionType == ReactionActionType.Metadata
-				&& reactionAction.MetadataKind == MetadataKind.Elide
-				&& actorHandler.SkipPreviewEnabled)
-			{
-				long[] previewBatch = reactionAction.EventIdsToSkip.ToArray();
-				leafNode.Engine.Reaction.RecordWouldSkip(previewBatch);
-
-				Parameters previewParameters = actorHandler.ParametersPool.Rent();
-				try
-				{
-					CollectAllParametersFromChain(leafNode, previewParameters);
-					leafNode.Engine.Reaction.RecordCompleteMatch(leafNode.EntryId, leafNode.OccurredAt, previewBatch, previewParameters);
-				}
-				finally
-				{
-					previewParameters.PurgeUserParameters();
-					actorHandler.ParametersPool.Return(previewParameters);
-				}
-
-				reactionAction.EventIdsToSkip.Clear();
-				if (leafNode.Engine == null || !leafNode.Engine.IsMany)
-					PruneNode(leafNode);
-				return;
-			}
-
 			bool shouldExecuteAction = true;
+			bool checkpointAfterAction = false;
 
 			if (reactionAction.ActionType == ReactionActionType.Metadata && reactionAction.MetadataKind == MetadataKind.Elide && diaryStorage != null && reactionId > 0)
 			{
+				RequireElisionKeepsCommitmentsWhole(leafNode, reactionAction.EventIdsToSkip.ToArray());
+
 				if (forEachSpec != null)
 				{
 					// Coverage (ForEach): concurrent multi-anchor matches close OUT of
@@ -1637,7 +1770,10 @@ namespace Puppeteer.EventSourcing.Follower
 			}
 			else
 			{
-				SaveCheckpointNonTransactional(_checkpointBuffer);
+				// Saved once the action has run, not before: a checkpoint written ahead of an
+				// action that then faults has already moved past the entry, and a Job that stops
+				// on that fault would resume after it instead of at it.
+				checkpointAfterAction = true;
 			}
 
 			if (!shouldExecuteAction)
@@ -1655,7 +1791,7 @@ namespace Puppeteer.EventSourcing.Follower
 			try
 			{
 				CollectAllParametersFromChain(leafNode, allParameters);
-
+				InjectBodyEntryArguments(leafNode, allParameters);
 
 #if DEBUG
 				if (reactionAction.ActionType == ReactionActionType.Metadata && reactionAction.MetadataKind == MetadataKind.Elide)
@@ -1673,7 +1809,18 @@ namespace Puppeteer.EventSourcing.Follower
 				long[] chainSnapshot = reactionAction.EventIdsToSkip.ToArray();
 				leafNode.Engine.Reaction.RecordCompleteMatch(leafNode.EntryId, leafNode.OccurredAt, chainSnapshot, allParameters);
 
-				leafNode.Engine.ExecuteAction(allParameters, leafNode.EntryId, leafNode.OccurredAt);
+				Reaction acting = leafNode.Engine.Reaction;
+				acting.ClosingEntryArguments = leafNode.EntryArguments;
+				try
+				{
+					leafNode.Engine.ExecuteAction(allParameters, leafNode.EntryId, leafNode.OccurredAt);
+				}
+				finally
+				{
+					acting.ClosingEntryArguments = null;
+				}
+
+				if (checkpointAfterAction) SaveCheckpointNonTransactional(_checkpointBuffer);
 
 				// PHASE 5A-2: only save the Confirmed checkpoint if ExecuteAction() succeeded.
 				// On failure, leave a gap (detected > confirmed) so the retry kicks in.
@@ -1688,7 +1835,12 @@ namespace Puppeteer.EventSourcing.Follower
 				// The gap (detected > confirmed) will trigger a retry on the next Execute().
 #if DEBUG
 				System.Diagnostics.Debug.WriteLine($"[MatchTree] ExecuteAction failed: {ex.Message}. Confirmed checkpoint NOT saved (gap will trigger retry)");
+#else
+				_ = ex;
 #endif
+				// A match whose action the stopped actor refused is not consumed: its effect
+				// has not happened, and the rebuilt actor must find it again.
+				if (checkpointAfterAction && ConsumesFaultedMatch && !actorHandler.IsStopped) SaveCheckpointNonTransactional(_checkpointBuffer);
 				throw;
 			}
 			finally
@@ -1728,6 +1880,7 @@ namespace Puppeteer.EventSourcing.Follower
 			try
 			{
 				CollectAllParametersFromChain(leafNode, allParameters);
+				InjectBodyEntryArguments(leafNode, allParameters);
 				string payload = reaction.RenderOutboxPayload(allParameters);
 
 				CheckpointVector vector = CheckpointVector.FromDictionary(_checkpointBuffer);
@@ -1765,6 +1918,26 @@ namespace Puppeteer.EventSourcing.Follower
 				PruneNode(leafNode);
 		}
 
+		// An elision never splits an attention commitment (ActorHandler.
+		// RequireElisionKeepsCommitmentsWhole). A refused batch marks nothing and is
+		// consumed like a match whose action faulted: it is dropped here so it cannot leak
+		// into the next match or into the close-of-pass flush, and the refusal reaches the
+		// faulted-entry policy, under which an eliding Job reports it and continues.
+		private void RequireElisionKeepsCommitmentsWhole(MatchNode leafNode, long[] eventIds)
+		{
+			try
+			{
+				actorHandler.RequireElisionKeepsCommitmentsWhole(eventIds, diaryStorage.EventElisionStorage);
+			}
+			catch (LanguageException)
+			{
+				reactionAction.EventIdsToSkip.Clear();
+				if (leafNode.Engine == null || !leafNode.Engine.IsMany)
+					PruneNode(leafNode);
+				throw;
+			}
+		}
+
 		// CHECKPOINT/RESUME/DEDUP POLICY — read before touching this.
 		// Full detail and matrix: notes/reactions-checkpoint-policy.md
 		//
@@ -1782,8 +1955,7 @@ namespace Puppeteer.EventSourcing.Follower
 		//   - resume = two global cursors: read-front (high-water) + closed-frontier
 		//     (min open anchor), bounded by settle (.Aged is its gate).
 		//   - cold-start: Job/Cue with a local journal -> re-reads [closed, high-water]; a
-		//     pure replication consumer (cannot rewind) -> snapshot of open matches; Shadow ->
-		//     nothing (does not commit, does not resume).
+		//     pure replication consumer (cannot rewind) -> snapshot of open matches.
 		private bool VerifyAndSaveTransactional(MatchNode leafNode, List<long> matchEntryIds, Dictionary<int, long> newCheckpoint)
 		{
 			// Lexicographic comparison of the checkpoint.
@@ -1816,7 +1988,12 @@ namespace Puppeteer.EventSourcing.Follower
 
 			// Use the timestamp of the last event in the match (from the diary), NOT DateTime.Now from the pod.
 			CheckpointCommit commit = CheckpointCommit.FromMatchChain(leafNode, reactionId, leafNode.OccurredAt);
+			RequireElisionKeepsCommitmentsWhole(leafNode, commit.EventIds);
 			bool success = diaryStorage.MarkEventsAsElidedWithCheckpoint(commit);
+			// Backends write these markers inside their checkpoint transaction, past the
+			// counting wrappers. A lost race means another writer marked the same range, so
+			// the store is dirty either way.
+			diaryStorage.EventElisionStorage?.NoteEventsElided();
 
 			if (!success)
 			{
@@ -1907,6 +2084,8 @@ namespace Puppeteer.EventSourcing.Follower
 					// Log the error but do NOT throw — we don't want this to fail the whole flow.
 #if DEBUG
 					System.Diagnostics.Debug.WriteLine($"[MatchTree] Error saving Confirmed checkpoint for seekLevel={seekLevel}: {ex.Message}");
+#else
+					_ = ex;
 #endif
 				}
 			}
@@ -1937,6 +2116,34 @@ namespace Puppeteer.EventSourcing.Follower
 			if (node.CapturedParams != null)
 			{
 				CopyParameters(node.CapturedParams, destination);
+			}
+		}
+
+		// The entry arguments the action's body reads ('@name' of the closing Seek's entry,
+		// 'SeekName.@name' of an earlier one) join the body's parameters under their own names.
+		// A capture of the trajectory with the same name is already there and wins. The Seek
+		// whose entry is read admitted it only if its Action declares the name, so a node that
+		// lacks the arguments is one restored from a coverage snapshot.
+		private static void InjectBodyEntryArguments(MatchNode leafNode, Parameters destination)
+		{
+			ArgumentNullException.ThrowIfNull(leafNode);
+			ArgumentNullException.ThrowIfNull(destination);
+
+			var reads = leafNode.Engine?.Reaction?.BodyEntryArguments;
+			if (reads == null) return;
+
+			foreach (var (parameterName, seekName, argumentName) in reads)
+			{
+				if (destination.ContainsParameter(parameterName)) continue;
+
+				MatchNode source = seekName == null ? leafNode : FindAncestorBySeekName(leafNode, seekName);
+				string reference = seekName == null ? "@" + argumentName : seekName + ".@" + argumentName;
+				Parameters arguments = source?.EntryArguments;
+				if (arguments == null || !arguments.ContainsParameter(argumentName))
+					throw new LanguageException($"Reaction '{leafNode.Engine.Reaction.Name}': its body reads '{reference}', but the node of Seek '{source?.Engine?.PatternDescription ?? seekName}' does not hold the arguments of its entry. A node restored from a coverage snapshot carries captures only.");
+
+				Parameter argument = arguments[argumentName];
+				destination[parameterName, argument.DeclaredType] = argument.GetValue();
 			}
 		}
 
@@ -2112,6 +2319,13 @@ namespace Puppeteer.EventSourcing.Follower
 				node.CapturedParams = null;
 			}
 
+			if (node.ManyKey != null && node.Engine != null)
+			{
+				var bucketId = new ManyBucketId(node.Parent, node.Engine, node.ManyKey);
+				if (manyBuckets.TryGetValue(bucketId, out MatchNode indexed) && ReferenceEquals(indexed, node))
+					manyBuckets.Remove(bucketId);
+			}
+
 			// Remove from the parent's list.
 			if (node.Parent != null)
 			{
@@ -2167,7 +2381,7 @@ namespace Puppeteer.EventSourcing.Follower
 			// must survive to reach TickPendingSettle. The whole subtree is skipped. A parked
 			// closing leg is a CHILDLESS leaf, so without this it would be the first thing the
 			// staleness sweep collects — losing the settling match outright.
-			if (node.Parent == null && IsOpenRoot(node)) return;
+			if (node.Parent == null && IsOpenRootNode(node)) return;
 
 			// Bottom-up: recurse into children first so the leaves get pruned
 			for (int i = node.Children.Count - 1; i >= 0; i--)
@@ -2222,14 +2436,105 @@ namespace Puppeteer.EventSourcing.Follower
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(symbolName);
 			ArgumentNullException.ThrowIfNull(ancestor);
 
-			switch (symbolName)
+			if (string.Equals(symbolName, "OccurredAt", StringComparison.OrdinalIgnoreCase))
 			{
-				case "OccurredAt":
-					target[placeholder, typeof(DateTime)] = ancestor.OccurredAt;
-					break;
-				default:
-					throw new LanguageException($"Unknown scoped symbol: '{symbolName}'. Valid: OccurredAt.");
+				target[placeholder, typeof(DateTime)] = ancestor.OccurredAt;
+				return;
 			}
+
+			// 'SeekName.@name': the argument 'name' of the entry that opened the ancestor's node.
+			// The ancestor Seek admitted that entry only if its Action declares 'name', so the
+			// arguments are there unless the node was restored from a coverage snapshot, which
+			// persists the trajectory's captures but not the entries' arguments.
+			Parameters arguments = ancestor.EntryArguments;
+			if (arguments == null || !arguments.ContainsParameter(symbolName))
+				throw new LanguageException($"'{ancestor.Engine?.PatternDescription}.@{symbolName}' cannot be read: the node of Seek '{ancestor.Engine?.PatternDescription}' (EntryId={ancestor.EntryId}) does not hold the arguments of its entry. A node restored from a coverage snapshot carries captures only.");
+
+			Parameter argument = arguments[symbolName];
+			target[placeholder, argument.DeclaredType] = argument.GetValue();
+		}
+
+		// Keeps the arguments of the entry that opens 'node' when a later Seek's Where reads
+		// them as 'SeekName.@name'. CurrentActionArguments is built fresh for every event and
+		// never mutated afterwards, so the node can hold the instance itself.
+		private static void RetainEntryArguments(MatchNode node, ReactionEngine engine, SymbolTable symbolTable)
+		{
+			ArgumentNullException.ThrowIfNull(node);
+			ArgumentNullException.ThrowIfNull(engine);
+			ArgumentNullException.ThrowIfNull(symbolTable);
+
+			if (!engine.RetainsEntryArguments) return;
+			node.EntryArguments = symbolTable.CurrentActionArguments;
+		}
+
+		// Entry-argument admission. A Seek whose Where reads '@name', or whose entry a later
+		// Seek reads as 'SeekName.@name', admits only an entry whose Action declares every such
+		// name. It is a property of the Action's signature, the same for every invocation, so
+		// an entry of an Action that does not declare the name is simply not this Seek's entry.
+		// An argument whose journaled value could not be read back is not admitted either, the
+		// graceful outcome the capture contract gives an unresolved declared parameter.
+		private bool AdmitsEntryArguments(ReactionEngine engine, SymbolTable symbolTable, EventData eventData)
+		{
+			List<string> required = engine.RequiredEntryArguments;
+			if (required == null) return true;
+
+			Parameters arguments = symbolTable.CurrentActionArguments;
+			foreach (string name in required)
+			{
+				if (arguments == null || !arguments.ContainsParameter(name))
+				{
+					if (eventData is ActionEventData actionData)
+						engine.Reaction.ReportUndeclaredEntryArgument(engine, actionData.ActionId, name);
+					return false;
+				}
+
+				Parameter argument = arguments[name];
+				if (argument.ParameterModifier == Parameter.Out)
+				{
+					throw ReactionDefinitionFault.Mark(new LanguageException(
+						$"The Where of Seek '{engine.PatternDescription}' reads '@{name}', an Out parameter of the matched Action. An Out parameter carries no journaled input value; read an In, InOut or Eval argument instead."));
+				}
+				if (argument.IsEmpty) return false;
+			}
+			return true;
+		}
+
+		// Binds this entry's '@name' arguments into the Where's parameter set. A capture of the
+		// trajectory with the same name wins: it is already in the set and it is the binding the
+		// author named in a pattern.
+		private static void InjectEntryArguments(ReactionEngine engine, Parameters target, Parameters matchedParameters, SymbolTable symbolTable)
+		{
+			List<string> names = engine.EntryArgumentNames;
+			if (names == null) return;
+
+			Parameters arguments = symbolTable.CurrentActionArguments;
+			foreach (string name in names)
+			{
+				if (matchedParameters.ContainsParameter(name)) continue;
+				Parameter argument = arguments[name];
+				target[name, argument.DeclaredType] = argument.GetValue();
+			}
+		}
+
+		// Only '@name' reads an entry argument; a bare 'name' keeps its meaning (a capture, a
+		// helper such as 'time', a class, an enum symbol). When a Where fails to build and one
+		// of its bare names is neither a capture nor resolvable, but the matched entry declares
+		// an argument of that name, the intent was almost certainly '@name': say so instead of
+		// surfacing the type error the unresolved name produced.
+		private static LanguageException BareEntryArgumentHint(ReactionEngine engine, Parameters matchedParameters, SymbolTable symbolTable, LanguageException fault)
+		{
+			List<string> bareNames = engine.BareWhereNames;
+			Parameters arguments = symbolTable.CurrentActionArguments;
+			if (bareNames == null || arguments == null) return null;
+
+			foreach (string name in bareNames)
+			{
+				if (matchedParameters.ContainsParameter(name)) continue;
+				if (!arguments.ContainsParameter(name)) continue;
+				return ReactionDefinitionFault.Mark(new LanguageException(
+					$"The Where of Seek '{engine.PatternDescription}' uses '{name}', which is not a capture of the trajectory. The matched entry declares an argument '{name}': write '@{name}' to read it. ({fault.Message})"));
+			}
+			return null;
 		}
 
 		// Evaluates the engine's Where clause against the current event.
@@ -2256,6 +2561,10 @@ namespace Puppeteer.EventSourcing.Follower
 			ArgumentNullException.ThrowIfNull(symbolTable);
 			ArgumentNullException.ThrowIfNull(eventData);
 
+			// Entry arguments: '@name' (this entry) and 'SeekName.@name' (an earlier Seek's entry)
+			// read journaled invocation arguments. Admission runs even without a Where of its own,
+			// because a later Seek may read this Seek's entry.
+			if (!AdmitsEntryArguments(engine, symbolTable, eventData)) return false;
 			if (!engine.HasWhere) return true;
 
 			Program cached = engine.CachedWhereProgram;
@@ -2282,6 +2591,7 @@ namespace Puppeteer.EventSourcing.Follower
 						dedicated[param.Name, param.ParameterType] = param.GetValue();
 					}
 					dedicated["OccurredAt", typeof(DateTime)] = eventData.OccurredAt;
+					InjectEntryArguments(engine, dedicated, matchedParameters, symbolTable);
 					if (engine.SeekScopedRefs != null)
 					{
 						foreach (var kvp in engine.SeekScopedRefs)
@@ -2297,7 +2607,17 @@ namespace Puppeteer.EventSourcing.Follower
 						}
 					}
 
-					string output = cached.ExecuteExpression(dedicated);
+					string output;
+					try
+					{
+						output = cached.ExecuteExpression(dedicated);
+					}
+					catch (LanguageException fault)
+					{
+						LanguageException hint = BareEntryArgumentHint(engine, matchedParameters, symbolTable, fault);
+						if (hint != null) throw hint;
+						throw;
+					}
 					return string.IsNullOrEmpty(output);
 				}
 			}
@@ -2314,6 +2634,7 @@ namespace Puppeteer.EventSourcing.Follower
 				}
 
 				whereParameters["OccurredAt", typeof(DateTime)] = eventData.OccurredAt;
+				InjectEntryArguments(engine, whereParameters, matchedParameters, symbolTable);
 
 				// PHASE 2: resolve scoped references SeekName.@Symbol by walking parentNode.Parent.
 				if (engine.SeekScopedRefs != null)
@@ -2332,11 +2653,25 @@ namespace Puppeteer.EventSourcing.Follower
 				}
 
 				string wrappedScript = "Check(" + (engine.NormalizedWhereExpression ?? engine.WhereExpression) + ") Error '__where_failed__';";
-				var parser = new Parser(actorHandler.Libraries, symbolTable);
-				parser.SetSource(wrappedScript);
-				var program = parser.Parse(isQuery: true, isCheck: false);
-				program.AdjustCompilationMode(useInterpretedMode: true, CompilationModePolicy.AlwaysInterpreted);
-				program.SolveReferences(whereParameters, withStaticValidation: true);
+				Program program;
+				try
+				{
+					var parser = new Parser(actorHandler.Libraries, symbolTable);
+					parser.SetSource(wrappedScript);
+					program = parser.Parse(isQuery: true, isCheck: false);
+					program.AdjustCompilationMode(useInterpretedMode: true, CompilationModePolicy.AlwaysInterpreted);
+					program.SolveReferences(whereParameters, withStaticValidation: true);
+				}
+				catch (Exception buildFault)
+				{
+					// A Where that cannot be parsed or resolved fails for every entry.
+					LanguageException hint = buildFault is LanguageException languageFault
+						? BareEntryArgumentHint(engine, matchedParameters, symbolTable, languageFault)
+						: null;
+					if (hint != null) throw hint;
+					ReactionDefinitionFault.Mark(buildFault);
+					throw;
+				}
 				program.LoadArguments(whereParameters);
 
 				string output = program.Execute();
@@ -2368,7 +2703,7 @@ namespace Puppeteer.EventSourcing.Follower
 			long minOpenAnchor = long.MaxValue;
 			foreach (var root in roots)
 			{
-				if (IsOpenRoot(root) && root.EntryId < minOpenAnchor)
+				if (IsOpenRootNode(root) && root.EntryId < minOpenAnchor)
 					minOpenAnchor = root.EntryId;
 			}
 
@@ -2395,6 +2730,16 @@ namespace Puppeteer.EventSourcing.Follower
 		// past an unsettled closure; the next resume would start past the anchor and lose the
 		// parked match. This mirrors CollectPendingSettleNodes (the settle tick), which already
 		// recurses — both routes must agree on what "parked" means.
+		// Many().ExceptLast() adds one more kind of open root: every bucket of its Many
+		// Seek, until the end of the pass marks it (ElideSupersededMembers). The stale sweep
+		// must not collect a bucket before then, or its members would go unmarked.
+		private bool IsOpenRootNode(MatchNode root)
+		{
+			if (root == null) return false;
+			if (reactionAction.ElideExceptLast && root.Engine != null && root.Engine.IsMany) return true;
+			return IsOpenRoot(root);
+		}
+
 		private static bool IsOpenRoot(MatchNode root)
 		{
 			if (root == null) return false;
@@ -2509,6 +2854,7 @@ namespace Puppeteer.EventSourcing.Follower
 				PruneNode(roots[i]);
 			}
 			roots.Clear();
+			manyBuckets.Clear();
 		}
 		internal int ActiveNodeCount
 		{
