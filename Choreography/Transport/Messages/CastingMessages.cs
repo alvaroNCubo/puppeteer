@@ -45,9 +45,9 @@ using Choreography.StageManager;
 
 namespace Choreography.Transport
 {
-    public sealed class CastingPropose : StageMessage
+    public sealed class CastingPropose : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.CastingPropose;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.CastingPropose;
 
         // Proposer's term at the time of proposing. The voter compares it with its
         // own term: if proposer.Term > voter.Term, the voter adopts the higher term
@@ -89,9 +89,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class CastingAccept : StageMessage
+    public sealed class CastingAccept : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.CastingAccept;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.CastingAccept;
 
         // Voter's term at the time of the vote (==proposer.Term after adopt).
         // The Candidate discards accepts with term != its current term (votes from
@@ -120,9 +120,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class CastingReject : StageMessage
+    public sealed class CastingReject : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.CastingReject;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.CastingReject;
 
         // Voter's term when rejecting. If voter.Term > proposer.Term, the proposer
         // learns from the reject that it is behind and adopts the higher term,
@@ -152,9 +152,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class DirectorAnnounce : StageMessage
+    public sealed class DirectorAnnounce : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.DirectorAnnounce;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.DirectorAnnounce;
 
         public PerformerId DirectorId { get; private set; }
 
@@ -199,9 +199,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class Heartbeat : StageMessage
+    public sealed class Heartbeat : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.Heartbeat;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.Heartbeat;
 
         public long DirectorMaxEntryId { get; private set; }
 

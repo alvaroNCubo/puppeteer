@@ -7,9 +7,9 @@ namespace Choreography.Transport
     // UsherForward (50): Stage -> Usher. Self-introduction of the new Stage after
     // accepting the QR invitation. Carries the pubkey with which the Usher seals the
     // JournalSecret, and the request signature (D7) for non-repudiation auditing.
-    public sealed class UsherJoinRequest : StageMessage
+    public sealed class UsherJoinRequest : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.UsherForward;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.UsherForward;
 
         public Guid InvitationNonce { get; private set; }
         public byte[] StagePublicKey { get; private set; }
@@ -91,9 +91,9 @@ namespace Choreography.Transport
     // implemented in this scaffold). Does NOT include DataStar yet: the Director
     // election and the catch-up start later, once the Stage has its identity and
     // infrastructure.
-    public sealed class UsherJoinResponse : StageMessage
+    public sealed class UsherJoinResponse : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.UsherResponse;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.UsherResponse;
 
         public bool Accepted { get; private set; }
         public string RejectionReason { get; private set; }

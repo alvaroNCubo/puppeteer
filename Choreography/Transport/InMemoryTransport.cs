@@ -11,11 +11,11 @@ using Puppeteer.EventSourcing;
 
 namespace Choreography.Transport
 {
-    internal sealed class InMemoryTransport : IStageTransport
+    internal sealed class InMemoryTransport : IStageManagerTransport
     {
         private readonly PerformerId _localId;
         private readonly IPuppeteerLogger _logger;
-        private readonly ConcurrentDictionary<string, TaskCompletionSource<IStageChannel>> _pendingInvitations = new();
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<IStageManagerChannel>> _pendingInvitations = new();
         private static readonly ConcurrentDictionary<string, InMemoryTransport> _registry = new();
 
         public InMemoryTransport(PerformerId localId, IPuppeteerLogger logger = null)
@@ -32,7 +32,7 @@ namespace Choreography.Transport
             return Task.FromResult(invitation);
         }
 
-        public async Task<IStageChannel> AcceptInvitationAsync(ConnectionInvitation invitation)
+        public async Task<IStageManagerChannel> AcceptInvitationAsync(ConnectionInvitation invitation)
         {
             if (invitation == null) throw new ArgumentNullException(nameof(invitation));
 
@@ -45,7 +45,7 @@ namespace Choreography.Transport
 
             if (!inviterTransport._pendingInvitations.TryGetValue(invitation.Address, out var tcs))
             {
-                tcs = new TaskCompletionSource<IStageChannel>();
+                tcs = new TaskCompletionSource<IStageManagerChannel>();
                 inviterTransport._pendingInvitations[invitation.Address] = tcs;
             }
 
@@ -54,11 +54,11 @@ namespace Choreography.Transport
             return channelB;
         }
 
-        public async Task<IStageChannel> WaitForConnectionAsync(ConnectionInvitation invitation, CancellationToken ct)
+        public async Task<IStageManagerChannel> WaitForConnectionAsync(ConnectionInvitation invitation, CancellationToken ct)
         {
             if (invitation == null) throw new ArgumentNullException(nameof(invitation));
 
-            var tcs = _pendingInvitations.GetOrAdd(invitation.Address, _ => new TaskCompletionSource<IStageChannel>());
+            var tcs = _pendingInvitations.GetOrAdd(invitation.Address, _ => new TaskCompletionSource<IStageManagerChannel>());
 
             using var registration = ct.Register(() => tcs.TrySetCanceled());
             var channel = await tcs.Task;
@@ -73,20 +73,20 @@ namespace Choreography.Transport
         }
     }
 
-    internal sealed class InMemoryChannel : IStageChannel
+    internal sealed class InMemoryChannel : IStageManagerChannel
     {
-        private readonly Channel<StageMessage> _incoming;
-        private readonly Channel<StageMessage> _outgoing;
+        private readonly Channel<StageManagerMessage> _incoming;
+        private readonly Channel<StageManagerMessage> _outgoing;
         private bool _connected = true;
         private InMemoryChannel _peer;
 
         public PerformerId RemotePerformerId { get; }
         public ChannelPurpose Purpose { get; }
         public bool IsConnected => _connected;
-        public event Action<IStageChannel> OnDisconnected;
+        public event Action<IStageManagerChannel> OnDisconnected;
 
         private InMemoryChannel(PerformerId remoteId, ChannelPurpose purpose,
-            Channel<StageMessage> incoming, Channel<StageMessage> outgoing)
+            Channel<StageManagerMessage> incoming, Channel<StageManagerMessage> outgoing)
         {
             RemotePerformerId = remoteId;
             Purpose = purpose;
@@ -97,8 +97,8 @@ namespace Choreography.Transport
         internal static (InMemoryChannel forInviter, InMemoryChannel forAccepter) CreatePair(
             PerformerId accepterId, PerformerId inviterId, ChannelPurpose purpose)
         {
-            var channelAtoB = Channel.CreateUnbounded<StageMessage>();
-            var channelBtoA = Channel.CreateUnbounded<StageMessage>();
+            var channelAtoB = Channel.CreateUnbounded<StageManagerMessage>();
+            var channelBtoA = Channel.CreateUnbounded<StageManagerMessage>();
 
             var forInviter = new InMemoryChannel(accepterId, purpose, channelBtoA, channelAtoB);
             var forAccepter = new InMemoryChannel(inviterId, purpose, channelAtoB, channelBtoA);
@@ -109,13 +109,13 @@ namespace Choreography.Transport
             return (forInviter, forAccepter);
         }
 
-        public async Task SendAsync(StageMessage message, CancellationToken ct = default)
+        public async Task SendAsync(StageManagerMessage message, CancellationToken ct = default)
         {
             if (!_connected) throw new InvalidOperationException("Channel is disconnected");
             await _outgoing.Writer.WriteAsync(message, ct);
         }
 
-        public async IAsyncEnumerable<StageMessage> Receive([EnumeratorCancellation] CancellationToken ct)
+        public async IAsyncEnumerable<StageManagerMessage> Receive([EnumeratorCancellation] CancellationToken ct)
         {
             await foreach (var message in _incoming.Reader.ReadAllAsync(ct))
             {

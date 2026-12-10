@@ -79,7 +79,7 @@ emulator -avd Pixel_7_API_34
 dotnet build -t:Run -f net9.0-android src/the host Performance.csproj
 ```
 
-Adapter de TLS (`TlsAdapterStream`) y crypto (BouncyCastle.Cryptography) son **managed puros** — el mismo código corre sin cambios en Android.
+El adapter de TLS (`TlsAdapterStream`) y el crypto (BouncyCastle.Cryptography) viven en `Ncubo.Puppeteer.Adapters.Sockets`, no en Choreography, y son **managed puros** — el mismo código corre sin cambios en Android.
 
 ### 2.4 WSL Linux (alternativa para path SMP real sin Android)
 
@@ -149,7 +149,7 @@ dotnet workload restore
 ```
 
 ### "JNI link error: libsimplex" o similar al cargar nativos en Android
-No aplica: Choreography **no usa** binarios nativos de SimpleX. Si ves esto es otra dep — revisá `Choreography.csproj`. Solo dependencia es `BouncyCastle.Cryptography` (managed).
+No aplica: el transport SimpleX **no usa** binarios nativos. Si ves esto es otra dep — revisá `Ncubo.Puppeteer.Adapters.Sockets.csproj`, que es donde vive el transport; su única dependencia de crypto es `BouncyCastle.Cryptography` (managed). `Choreography.csproj` no declara ningún paquete: sólo referencia el proyecto `Puppeteer`.
 
 ### "Cipher not supported" / "TLS handshake failed" en Windows
 Si el code path real (no stub) corre y falla con cipher: estás contra un server que sólo ofrece `TLS_CHACHA20_POLY1305_SHA256` y SChannel viejo no lo soporta. Soluciones:
@@ -158,7 +158,7 @@ Si el code path real (no stub) corre y falla con cipher: estás contra un server
 - O corré contra Linux/WSL.
 
 ### "DllNotFoundException" en Android al arrancar
-Las dependencias nativas viejas (`Sodium.Core`, `libsodium`) ya no se usan. Choreography migró a BouncyCastle managed. Si aún ves esto, revisá que `Choreography.csproj` **no** tenga `<PackageReference Include="Sodium.Core" />`.
+Las dependencias nativas viejas (`Sodium.Core`, `libsodium`) ya no se usan: el crypto del transport es BouncyCastle managed. Si aún ves esto, revisá que `Ncubo.Puppeteer.Adapters.Sockets.csproj` **no** tenga `<PackageReference Include="Sodium.Core" />`.
 
 ### Server local Docker se cierra apenas arranca
 Causa típica: falta `WEB_MANUAL=1`, server intenta bind port 443 HTTPS sin cert y falla. Mirá logs:
@@ -199,6 +199,6 @@ Server cerró el TLS — keyHash incorrecto o wire format incorrecto. Revisá:
 
 ## 7. Referencias
 
-- Repo: `Choreography/Transport/SimpleX/`
+- Repo: `Ncubo.Puppeteer.Adapters.Sockets/Transport/SimpleX/`
 - Spec SMP: https://github.com/simplex-chat/simplexmq/blob/master/protocol/simplex-messaging.md
 - Memory tags relacionados: `project_choreography_simplex_path_c`, `project_choreography_ushier_role`, `feedback_integration_tests_pipeline`.

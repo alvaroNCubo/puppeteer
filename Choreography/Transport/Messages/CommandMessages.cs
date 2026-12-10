@@ -12,9 +12,9 @@ namespace Choreography.Transport
         CheckThenCommand = 2
     }
 
-    public sealed class ForwardCommand : StageMessage
+    public sealed class ForwardCommand : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.ForwardCommand;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.ForwardCommand;
 
         public Guid CommandId { get; private set; }
         public ForwardCommandType CommandType { get; private set; }
@@ -140,13 +140,27 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class CommandResult : StageMessage
+    public sealed class CommandResult : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.CommandResult;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.CommandResult;
 
         public Guid CommandId { get; private set; }
         public string Result { get; private set; }
         public bool Success { get; private set; }
+
+        // The values the command left in the caller's Out and InOut slots, in the transport
+        // form of Parameters (empty when the command declared none). The Director executes a
+        // forwarded command on a Parameters rebuilt from the wire, so without this field the
+        // Cast's caller never sees them.
+        //
+        // HasOutputs tells "the Director returned its outputs" apart from "the Director
+        // predates this field". The field is appended at the END of the payload, so a member
+        // that predates it reads the rest of the message unchanged and ignores the trailing
+        // bytes, and a newer member reading an older reply finds no field (see
+        // StageManagerMessage.HasMorePayload) instead of misreading the next bytes. The Cast
+        // then refuses to report a default as the result (see StageManager.ForwardToDirector).
+        public bool HasOutputs { get; private set; }
+        public string Outputs { get; private set; } = string.Empty;
 
         public CommandResult(PerformerId senderId, Guid commandId, string result, bool success)
             : base(senderId)
@@ -154,6 +168,14 @@ namespace Choreography.Transport
             CommandId = commandId;
             Result = result ?? string.Empty;
             Success = success;
+        }
+
+        public CommandResult(PerformerId senderId, Guid commandId, string result, bool success, string outputs)
+            : this(senderId, commandId, result, success)
+        {
+            if (outputs == null) throw new ArgumentNullException(nameof(outputs));
+            HasOutputs = true;
+            Outputs = outputs;
         }
 
         internal CommandResult(PerformerId senderId, DateTime ts) : base(senderId, ts) { }
@@ -167,6 +189,13 @@ namespace Choreography.Transport
             writer.Write(resultBytes);
 
             writer.Write(Success);
+
+            if (HasOutputs)
+            {
+                byte[] outputsBytes = Encoding.UTF8.GetBytes(Outputs);
+                writer.Write(outputsBytes.Length);
+                writer.Write(outputsBytes);
+            }
         }
 
         protected override void ReadPayload(BinaryReader reader)
@@ -177,6 +206,13 @@ namespace Choreography.Transport
             Result = Encoding.UTF8.GetString(reader.ReadBytes(resultLen));
 
             Success = reader.ReadBoolean();
+
+            if (HasMorePayload(reader))
+            {
+                int outputsLen = reader.ReadInt32();
+                Outputs = Encoding.UTF8.GetString(reader.ReadBytes(outputsLen));
+                HasOutputs = true;
+            }
         }
     }
 }

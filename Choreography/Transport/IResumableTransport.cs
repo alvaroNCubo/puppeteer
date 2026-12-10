@@ -7,7 +7,7 @@ namespace Choreography.Transport
     // Bug 19 (SMP) — Optional transport capability: reopen a previously established
     // channel after a process-death, WITHOUT re-handshake.
     //
-    // This is a capability separate from IStageTransport (not all transports need it):
+    // This is a capability separate from IStageManagerTransport (not all transports need it):
     //   - PortableHttps re-binds its listener, so the host-driven rejoin already closes via
     //     WaitForConnectionAsync; it does not implement this.
     //   - InMemory does not persist; it does not implement this.
@@ -20,6 +20,6 @@ namespace Choreography.Transport
     public interface IResumableTransport
     {
         // Returns the resumed channel, or null if there is no persisted state for (peer, purpose).
-        Task<IStageChannel> ResumeChannelAsync(PerformerId peer, ChannelPurpose purpose, CancellationToken ct);
+        Task<IStageManagerChannel> ResumeChannelAsync(PerformerId peer, ChannelPurpose purpose, CancellationToken ct);
     }
 }

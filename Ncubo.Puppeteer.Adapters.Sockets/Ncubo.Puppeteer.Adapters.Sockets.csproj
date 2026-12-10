@@ -1,0 +1,52 @@
+
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GeneratePackageOnBuild>False</GeneratePackageOnBuild>
+    <!-- Published alongside Ncubo.Puppeteer and versioned WITH it. A host that
+         runs a networked StageManager installs this package; an app that only
+         hosts a Performance does not, and that is how it stays buildable for a
+         browser or a mobile target. The ASP.NET Core FrameworkReference above
+         travels into this package's own metadata, so the web host reaches
+         exactly the consumers who asked for it. -->
+    <IsPackable>true</IsPackable>
+    <Title>Ncubo.Puppeteer.Adapters.Sockets</Title>
+    <Description>Networked hosting for Choreography: the StageManager, the Usher onboarding flow, the HTTPS (Kestrel) and SimpleX (socket) transports, and SMTP reporting. Keeps the web host and raw sockets OUT of the Choreography core so an app that only hosts a Performance can run where neither exists.</Description>
+    <Company>NCubo Ideas</Company>
+    <Copyright>Copyright Â© 2026</Copyright>
+    <!-- Mirrors the core's assembly identity. The package version is supplied by
+         the pipeline (-p:Version) so all three packages ship as one matched set;
+         the assembly version stays pinned to the core's. -->
+    <VersionPrefix>2.0.1</VersionPrefix>
+    <AssemblyVersion>2.0.1</AssemblyVersion>
+    <PackageId>Ncubo.Puppeteer.Adapters.Sockets</PackageId>
+    <Authors>NCubo Ideas</Authors>
+    <GenerateDocumentationFile>False</GenerateDocumentationFile>
+  </PropertyGroup>
+
+  <!-- The web host lives HERE and nowhere below it. Kestrel backs the HTTPS
+       transport's listener; the shared framework it needs has no runtime pack
+       for the browser-wasm RID and is not published for the mobile target
+       frameworks, which is precisely why it cannot sit in the core an app on
+       those targets has to reference. -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+
+  <!-- Choreography.dll is SHIPPED INSIDE the Ncubo.Puppeteer package rather than
+       as a package of its own, so this reference must not turn into a package
+       dependency at pack time - there is no `Choreography` package to resolve.
+       PrivateAssets suppresses it; the dependency this package really needs,
+       Ncubo.Puppeteer, comes from the Puppeteer reference, whose PackageId that
+       is, and Choreography.dll arrives inside it. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Puppeteer\Puppeteer.csproj" />
+    <ProjectReference Include="..\Choreography\Choreography.csproj" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

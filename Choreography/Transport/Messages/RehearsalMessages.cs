@@ -16,9 +16,9 @@ namespace Choreography.Transport
         ActionDefs = 1
     }
 
-    public sealed class RehearsalRequest : StageMessage
+    public sealed class RehearsalRequest : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.RehearsalRequest;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.RehearsalRequest;
 
         public long LastKnownEntryId { get; private set; }
         public RehearsalMode Mode { get; private set; }
@@ -45,9 +45,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class RehearsalBegin : StageMessage
+    public sealed class RehearsalBegin : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.RehearsalBegin;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.RehearsalBegin;
 
         public long DirectorMaxEntryId { get; private set; }
 
@@ -69,9 +69,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class RehearsalChunk : StageMessage
+    public sealed class RehearsalChunk : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.RehearsalChunk;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.RehearsalChunk;
 
         public RehearsalChunkType ChunkType { get; private set; }
         public long FirstEntryId { get; private set; }
@@ -110,9 +110,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class RehearsalEnd : StageMessage
+    public sealed class RehearsalEnd : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.RehearsalEnd;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.RehearsalEnd;
 
         public RehearsalEnd(PerformerId senderId) : base(senderId) { }
         internal RehearsalEnd(PerformerId senderId, DateTime ts) : base(senderId, ts) { }
@@ -121,9 +121,9 @@ namespace Choreography.Transport
         protected override void ReadPayload(BinaryReader reader) { }
     }
 
-    public sealed class RehearsalAck : StageMessage
+    public sealed class RehearsalAck : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.RehearsalAck;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.RehearsalAck;
 
         public long LastEntryId { get; private set; }
 

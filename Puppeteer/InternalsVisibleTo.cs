@@ -6,6 +6,23 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("UnitTestChoreography")]
 [assembly: InternalsVisibleTo("Choreography")]
 [assembly: InternalsVisibleTo("UnitTestEShopOnPuppeteer")]
+// The SQL Server / MySQL storage backends. They derive from the internal storage
+// abstractions (DiaryStorage, PlaybillStore, EventElisionStorage, ...) and plug
+// into the internal provider registry, so they need the same visibility they had
+// while they lived here. The grant -- rather than a public storage SPI -- is what
+// lets the drivers leave the core without turning "which backends exist" into
+// published surface: a custom backend is still not an extension point, it is
+// still a recompile, and the only thing that changed is which assembly holds it.
+[assembly: InternalsVisibleTo("Ncubo.Puppeteer.Adapters.Sql")]
+
+// The networked hosting adapter, which carries the StageManager. A Stage
+// replicates the Performance's operational evidence, and the raw record and
+// schema hooks it drives on the Playbill are internal -- replication is a
+// framework concern, not something a host writes by hand.
+[assembly: InternalsVisibleTo("Ncubo.Puppeteer.Adapters.Sockets")]
+// The HTTP adapter reads the PerformError an exception carries (PerformError.TryFind).
+[assembly: InternalsVisibleTo("Ncubo.Puppeteer.Adapters")]
+
 [assembly: InternalsVisibleTo("UnitTestGrzybekOnPuppeteer")]
 
 // The published labs of Papers 2 and 5, which live in the puppeteer-papers repository

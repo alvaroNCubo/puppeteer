@@ -33,9 +33,9 @@ namespace Choreography.Transport
     // Address encapsulates everything AcceptInvitationAsync needs (verified in
     // InMemoryTransport and HttpsTransport). That is why only the two Address travel.
 
-    public sealed class RehandshakeRequest : StageMessage
+    public sealed class RehandshakeRequest : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.RehandshakeRequest;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.RehandshakeRequest;
 
         // Highest journal EntryId of the Cast at the time of requesting the re-handshake.
         // The Director uses it as peerLastEntryId for the catch-up: it sends the entries
@@ -60,9 +60,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class RehandshakeProposal : StageMessage
+    public sealed class RehandshakeProposal : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.RehandshakeProposal;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.RehandshakeProposal;
 
         // Address of the invitations just created by the Director. The Cast
         // reconstructs ConnectionInvitation(SenderId, Replication/Command, Address)

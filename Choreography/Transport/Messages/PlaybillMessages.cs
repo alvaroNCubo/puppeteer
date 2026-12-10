@@ -20,9 +20,9 @@ namespace Choreography.Transport
     // schemas before any records. So the record cue never needs to repeat the
     // declarations; the schema name is the record's "action identity".
 
-    public sealed class PlaybillSchemaCue : StageMessage
+    public sealed class PlaybillSchemaCue : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.PlaybillSchemaCue;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.PlaybillSchemaCue;
 
         public string SchemaName { get; private set; }
         public string Declarations { get; private set; }
@@ -58,9 +58,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class PlaybillCue : StageMessage
+    public sealed class PlaybillCue : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.PlaybillCue;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.PlaybillCue;
 
         public long EntryId { get; private set; }
         public string SchemaName { get; private set; }

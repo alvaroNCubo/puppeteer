@@ -5,9 +5,9 @@ using Choreography.StageManager;
 
 namespace Choreography.Transport
 {
-    public sealed class MemberJoin : StageMessage
+    public sealed class MemberJoin : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.MemberJoin;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.MemberJoin;
 
         public MemberJoin(PerformerId senderId) : base(senderId) { }
         internal MemberJoin(PerformerId senderId, DateTime ts) : base(senderId, ts) { }
@@ -16,9 +16,9 @@ namespace Choreography.Transport
         protected override void ReadPayload(BinaryReader reader) { }
     }
 
-    public sealed class MemberJoinAck : StageMessage
+    public sealed class MemberJoinAck : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.MemberJoinAck;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.MemberJoinAck;
 
         public bool Accepted { get; private set; }
 
@@ -40,9 +40,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class MemberListMessage : StageMessage
+    public sealed class MemberListMessage : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.MemberList;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.MemberList;
 
         public byte[] SerializedMembers { get; private set; }
 
@@ -67,9 +67,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class MemberExpel : StageMessage
+    public sealed class MemberExpel : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.MemberExpel;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.MemberExpel;
 
         public PerformerId TargetId { get; private set; }
 
@@ -91,9 +91,9 @@ namespace Choreography.Transport
         }
     }
 
-    public sealed class MemberLeave : StageMessage
+    public sealed class MemberLeave : StageManagerMessage
     {
-        public override StageMessageType MessageType => StageMessageType.MemberLeave;
+        public override StageManagerMessageType MessageType => StageManagerMessageType.MemberLeave;
 
         public MemberLeave(PerformerId senderId) : base(senderId) { }
         internal MemberLeave(PerformerId senderId, DateTime ts) : base(senderId, ts) { }

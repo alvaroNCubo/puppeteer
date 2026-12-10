@@ -2,6 +2,13 @@ using System;
 
 namespace Choreography.StageManager
 {
+    // The identity of a performer. It lives in the CORE even though the
+    // StageManager that hosts a networked performer does not: every transport
+    // abstraction and every wire message carries this value, so placing it with
+    // the hosting adapter would invert the dependency and drag the whole
+    // networked tier back into an app that only hosts a Performance. The
+    // namespace is kept for source compatibility -- an assembly boundary is not
+    // a namespace boundary.
     public readonly struct PerformerId : IEquatable<PerformerId>, IComparable<PerformerId>
     {
         public Guid Value { get; }

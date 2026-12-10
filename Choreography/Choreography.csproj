@@ -2,7 +2,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <GeneratePackageOnBuild>False</GeneratePackageOnBuild>
     <IsPackable>false</IsPackable>
     <Title>Choreography</Title>
@@ -14,30 +14,36 @@
     <AssemblyVersion>0.1.0</AssemblyVersion>
   </PropertyGroup>
 
-  <ItemGroup>
-    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
-  </ItemGroup>
-  <!-- The Kafka Tell transport (KafkaTellTransport / KafkaTellConsumer) is
-       deliberately broker-client-agnostic: it depends only on the IKafkaBroker
-       seam, never on a Kafka client package. So core takes no dependency on any
-       specific Kafka client or version. A host binds a concrete IKafkaBroker for
-       the Kafka client/version it runs (a Confluent.Kafka reference binding ships
-       in the test project and is reproduced in docs/messaging/30-kafka-transport.md). -->
+  <!-- The brokered Tell transport (BrokerTellTransport / BrokerTellConsumer) is
+       deliberately broker-client-agnostic: it depends only on the IMessageBroker
+       seam, never on a broker client package. So core takes no dependency on any
+       broker client or version. The concrete bindings ship as adapter packages
+       (Ncubo.Puppeteer.Adapters.Kafka, .RabbitMq, .Mqtt); see
+       docs/messaging/30-broker-transport.md. -->
 
-  <!-- Paper 7 Phase 2: HttpsTransport runs on Kestrel with a self-signed
-       TLS certificate so peers in separate Docker containers can connect.
-       Hosts of Choreography therefore need the ASP.NET Core shared
-       framework available at runtime â€” the same situation as any other
-       .NET 9 web application. -->
-  <ItemGroup>
-    <FrameworkReference Include="Microsoft.AspNetCore.App" />
-  </ItemGroup>
+  <!-- No FrameworkReference to the web host, and no raw-socket transport. The
+       Kestrel-backed HTTPS listener, the SimpleX socket transport, the
+       StageManager that instantiates them, the Usher onboarding flow and the
+       SMTP reporting sink all live in Ncubo.Puppeteer.Adapters.Sockets. An app
+       that only hosts a Performance references this project alone and builds
+       for browser-wasm or a mobile target, where that shared framework has no
+       runtime pack at all. ChoreographyCoreDependencyTests pins this.
+
+       The crypto package those two use travelled with them, and is declared by
+       that adapter alone. Note that a PackageReference left behind for code
+       that moved is invisible to the reference-graph guard: unused, it emits no
+       IL reference, yet restore still propagates it into the publish output of
+       every app that references this project. -->
 
   <ItemGroup>
     <ProjectReference Include="..\Puppeteer\Puppeteer.csproj" />
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The networked hosting adapter. Stage builds the internal
+         InMemoryTransport and the transports carry internal channel types, so
+         the code keeps the visibility it had while it lived here. -->
+    <InternalsVisibleTo Include="Ncubo.Puppeteer.Adapters.Sockets" />
     <InternalsVisibleTo Include="UnitTestChoreography" />
     <InternalsVisibleTo Include="Choreography.Observability.ElasticApm" />
     <!-- Paper 7 Phase 1 existence-proof harness needs the same access to
