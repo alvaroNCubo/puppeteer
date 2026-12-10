@@ -1,0 +1,43 @@
+
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GeneratePackageOnBuild>False</GeneratePackageOnBuild>
+    <!-- Published alongside Ncubo.Puppeteer and versioned WITH it, like the other
+         two adapters. An ASP.NET Core host installs this for the IActionResult
+         perform ergonomics; an app on a browser or mobile target does not, which
+         is what keeps the web host out of its reference graph. -->
+    <IsPackable>true</IsPackable>
+    <Title>Ncubo.Puppeteer.Adapters</Title>
+    <Description>Host-integration adapters for Puppeteer. Keeps host-only concerns (ASP.NET Core, transport, persistence providers) OUT of the WASM-hostable core (Puppeteer / Choreography) so an actor can run as a Paper 10 'criatura'. First piece: ValueTask&lt;IActionResult&gt; perform ergonomics.</Description>
+    <Company>NCubo Ideas</Company>
+    <Copyright>Copyright Â© 2026</Copyright>
+    <!-- Mirrors the core's assembly identity; the package version is supplied by
+         the pipeline (-p:Version) so all four packages ship as one matched set. -->
+    <VersionPrefix>2.0.1</VersionPrefix>
+    <AssemblyVersion>2.0.1</AssemblyVersion>
+    <PackageId>Ncubo.Puppeteer.Adapters</PackageId>
+    <Authors>NCubo Ideas</Authors>
+    <!-- The perform helpers intentionally keep the requested ergonomic names
+         (PerformQueryAsJson, ...) rather than an "Async" suffix, so silence the
+         VS threading analyzer that flows in transitively from Puppeteer. -->
+    <NoWarn>$(NoWarn);VSTHRD200</NoWarn>
+  </PropertyGroup>
+
+  <!-- ASP.NET Core shared framework: gives us IActionResult / ContentResult /
+       StatusCodes at the net10.0 level (not the legacy Mvc 2.2.x packages that
+       core Puppeteer still carries). This is the ONLY assembly in the solution
+       that takes an intentional ASP.NET dependency for MVC result types. -->
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <!-- Extensions target ActorV2Invocation / FormatterContext (core Puppeteer)
+       and the assembled verbs, Verb / VerbInvocation (Choreography). -->
+  <ItemGroup>
+    <ProjectReference Include="..\Puppeteer\Puppeteer.csproj" />
+    <ProjectReference Include="..\Choreography\Choreography.csproj" />
+  </ItemGroup>
+
+</Project>

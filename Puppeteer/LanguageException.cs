@@ -22,6 +22,13 @@ namespace Puppeteer
 			column_Renamed = 0;
 		}
 
+		protected LanguageException(string message, Exception innerException) : base(message, innerException)
+		{
+			ArgumentNullException.ThrowIfNull(innerException);
+			row_Renamed = 0;
+			column_Renamed = 0;
+		}
+
 		public string lineWithError()
 		{
 			return base.Message;

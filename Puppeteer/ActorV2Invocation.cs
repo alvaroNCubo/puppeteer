@@ -112,11 +112,14 @@ namespace Puppeteer
 		{
 			ArgumentNullException.ThrowIfNull(configure);
 
-			// Rent BY SHAPE with key = _script: the parameter shape is invariant
-			// per operation, so the rented instance keeps its slots and configure
-			// only overwrites values.
+			// Rent BY SHAPE with key = _script: the rented instance keeps the slots of its
+			// previous caller and configure only overwrites values. One text may be
+			// performed by callers that bind different lists, so the slots this configure
+			// does not bind are dropped (EndBinding) instead of carrying another caller's
+			// values into this call and its journal entry.
 			var parameters = _actor.Handler.ParametersPool.Rent(_script);
 			configure(parameters);
+			parameters.EndBinding();
 
 			return new ActorV2Invocation(_actor, _scriptForChk, _script, parameters, parametersAutoRented: false, parametersKeyed: true,
 				_playbill, _playbillSchemaName, _playbillValues);
@@ -151,8 +154,11 @@ namespace Puppeteer
 				// original value) leaves the script's computed result intact for the
 				// write-back below. Copying every parameter as plain In would let Clear wipe
 				// the Out/InOut result before WriteBackOutputsFrom could read it.
-				parameters[p.ParameterModifier, p.Name, p.ParameterType] = p.GetValue();
+				// DeclaredType, not ParameterType: the stored type erases Nullable<T>, so copying
+				// by it would re-declare a nullable slot as non-nullable and refuse its null.
+				parameters[p.ParameterModifier, p.Name, p.DeclaredType] = p.GetValue();
 			}
+			parameters.EndBinding();
 
 			return new ActorV2Invocation(_actor, _scriptForChk, _script, parameters, parametersAutoRented: false, parametersKeyed: true,
 				_playbill, _playbillSchemaName, _playbillValues, writeBackTarget: source);
@@ -220,37 +226,35 @@ namespace Puppeteer
 			if (parameters == null)
 			{
 				parameters = _actor.Handler.ParametersPool.Rent(_script);
+				// Nothing is bound: the previous caller's slots must not reach this call.
+				parameters.EndBinding();
 				autoRented = true;
 			}
 
 			try
 			{
-				string output = _actor.Handler.PerformCheckThenCmd(_scriptForChk, _script, parameters);
+				string output = _actor.Handler.PerformCheckThenActionCmd(_scriptForChk, _script, parameters, out long journaledEntryId);
 				_writeBackTarget?.WriteBackOutputsFrom(parameters);
-				WritePlaybillIfNeeded();
+				WritePlaybillIfNeeded(journaledEntryId);
 				return output;
 			}
 			catch (Exception ex)
 			{
-				_actor.RaiseExecutionFailed(new ActorExecutionError(
-					_actor.Name, _script, parameters, isQuery: false, DateTime.UtcNow, ex));
+				ReportFailure(ex, parameters, isQuery: false);
 				throw;
 			}
 			finally
 			{
-				if (parameters != null)
+				// Only an instance rented BY SHAPE for this invocation (auto-rent or
+				// WithParameters(configure)/WithParameters(source)) is returned here, under
+				// key _script (shape invariant per operation). An external RentedParameter
+				// lease is only borrowed: its holder reads the Out values after the Perform
+				// and its Dispose returns the instance. Returning it here too put it back on
+				// the free stack while the holder still used it, so the next keyless renter
+				// (another lease, or a Reaction's matching) was handed the same instance.
+				if (autoRented || _parametersKeyed)
 				{
-					// Keyed when the instance came from a Rent BY SHAPE (auto-rent or
-					// WithParameters(configure)); keyless for the external
-					// RentedParameter lease. The key is _script (shape invariant per operation).
-					if (autoRented || _parametersKeyed)
-					{
-						_actor.Handler.ParametersPool.Return(_script, parameters);
-					}
-					else
-					{
-						_actor.Handler.ParametersPool.Return(parameters);
-					}
+					_actor.Handler.ParametersPool.Return(_script, parameters);
 				}
 			}
 		}
@@ -265,42 +269,64 @@ namespace Puppeteer
 			if (parameters == null)
 			{
 				parameters = _actor.Handler.ParametersPool.Rent(_script);
+				// Nothing is bound: the previous caller's slots must not reach this call.
+				parameters.EndBinding();
 				autoRented = true;
 			}
 
 			try
 			{
-				string output = _actor.Handler.PerformCmd(_script, parameters);
+				string output = _actor.Handler.PerformActionCmd(_script, parameters, out long journaledEntryId);
 				_writeBackTarget?.WriteBackOutputsFrom(parameters);
-				WritePlaybillIfNeeded();
+				WritePlaybillIfNeeded(journaledEntryId);
 				return output;
 			}
 			catch (Exception ex)
 			{
-				_actor.RaiseExecutionFailed(new ActorExecutionError(
-					_actor.Name, _script, parameters, isQuery: false, DateTime.UtcNow, ex));
+				ReportFailure(ex, parameters, isQuery: false);
 				throw;
 			}
 			finally
 			{
-				if (parameters != null)
+				// Only an instance rented BY SHAPE for this invocation (auto-rent or
+				// WithParameters(configure)/WithParameters(source)) is returned here, under
+				// key _script (shape invariant per operation). An external RentedParameter
+				// lease is only borrowed: its holder reads the Out values after the Perform
+				// and its Dispose returns the instance. Returning it here too put it back on
+				// the free stack while the holder still used it, so the next keyless renter
+				// (another lease, or a Reaction's matching) was handed the same instance.
+				if (autoRented || _parametersKeyed)
 				{
-					// Keyed when the instance came from a Rent BY SHAPE (auto-rent or
-					// WithParameters(configure)); keyless for the external
-					// RentedParameter lease. The key is _script (shape invariant per operation).
-					if (autoRented || _parametersKeyed)
-					{
-						_actor.Handler.ParametersPool.Return(_script, parameters);
-					}
-					else
-					{
-						_actor.Handler.ParametersPool.Return(parameters);
-					}
+					_actor.Handler.ParametersPool.Return(_script, parameters);
 				}
 			}
 		}
 
 		public string PerformQuery()
+		{
+			return PerformQueryCapturing(capture: null);
+		}
+
+		// The query's document in a pooled buffer instead of a string: it is copied while the
+		// read lock is held, and the caller writes it out after the lock is released and
+		// disposes it. Meant for large documents, whose string would land on the large object
+		// heap on every call.
+		public RentedOutput PerformQueryRented()
+		{
+			var capture = new RentedOutput();
+			try
+			{
+				PerformQueryCapturing(capture);
+				return capture;
+			}
+			catch
+			{
+				capture.Dispose();
+				throw;
+			}
+		}
+
+		private string PerformQueryCapturing(RentedOutput capture)
 		{
 			if (string.IsNullOrEmpty(_script)) throw new LanguageException($"{nameof(PerformQuery)} must be used with a script to be executed.");
 			if (!string.IsNullOrEmpty(_scriptForChk)) throw new LanguageException("PerformQuery should not be used with a script that has a check condition. Use PerformCheckThenCommand instead.");
@@ -310,38 +336,52 @@ namespace Puppeteer
 			if (parameters == null)
 			{
 				parameters = _actor.Handler.ParametersPool.Rent(_script);
+				// Nothing is bound: the previous caller's slots must not reach this call.
+				parameters.EndBinding();
 				autoRented = true;
 			}
 
 			try
 			{
-				string output = _actor.Handler.PerformQry(_script, parameters);
+				string output;
+				if (capture == null)
+				{
+					output = _actor.Handler.PerformActionQry(_script, parameters);
+				}
+				else
+				{
+					_actor.Handler.PerformActionQryInto(_script, parameters, capture);
+					output = string.Empty;
+				}
 				_writeBackTarget?.WriteBackOutputsFrom(parameters);
 				return output;
 			}
 			catch (Exception ex)
 			{
-				_actor.RaiseExecutionFailed(new ActorExecutionError(
-					_actor.Name, _script, parameters, isQuery: true, DateTime.UtcNow, ex));
+				ReportFailure(ex, parameters, isQuery: true);
 				throw;
 			}
 			finally
 			{
-				if (parameters != null)
+				// Only an instance rented BY SHAPE for this invocation (auto-rent or
+				// WithParameters(configure)/WithParameters(source)) is returned here, under
+				// key _script (shape invariant per operation). An external RentedParameter
+				// lease is only borrowed: its holder reads the Out values after the Perform
+				// and its Dispose returns the instance. Returning it here too put it back on
+				// the free stack while the holder still used it, so the next keyless renter
+				// (another lease, or a Reaction's matching) was handed the same instance.
+				if (autoRented || _parametersKeyed)
 				{
-					// Keyed when the instance came from a Rent BY SHAPE (auto-rent or
-					// WithParameters(configure)); keyless for the external
-					// RentedParameter lease. The key is _script (shape invariant per operation).
-					if (autoRented || _parametersKeyed)
-					{
-						_actor.Handler.ParametersPool.Return(_script, parameters);
-					}
-					else
-					{
-						_actor.Handler.ParametersPool.Return(parameters);
-					}
+					_actor.Handler.ParametersPool.Return(_script, parameters);
 				}
 			}
+		}
+
+		// Reported while the parameters still hold this call's values: they return to the
+		// pool right after.
+		private void ReportFailure(Exception failure, Parameters parameters, bool isQuery)
+		{
+			_actor.ReportFailure(failure, _scriptForChk ?? string.Empty, _script, isQuery, parameters, _playbillValues);
 		}
 
 		// Second-write: after the actor's journal write succeeds, persist the
@@ -349,13 +389,19 @@ namespace Puppeteer
 		// policy (signed in project_playbill_design.md): if this write throws,
 		// the journal entry remains and the exception propagates to the caller —
 		// gap detection via LEFT JOIN forensic query.
-		private void WritePlaybillIfNeeded()
+		//
+		// The record is keyed by the entry THIS command journaled, as the handler reports it
+		// from under the write lock. A command that journaled nothing (a check-then-command
+		// whose check refused it) has no entry to audit, so no record is written: keying it by
+		// the handler's current EntryId filed it under the previous command's entry, and once
+		// the lock is released that EntryId may also belong to a concurrent command.
+		private void WritePlaybillIfNeeded(long journaledEntryId)
 		{
 			if (_playbill == null) return;
 			if (_playbillValues == null) return; // dev did not chain WithPlaybill — permissive policy
+			if (journaledEntryId <= 0) return;
 
-			long entryId = _actor.Handler.EntryId;
-			_playbill.WriteRecord(entryId, _playbillSchemaName, _playbillValues);
+			_playbill.WriteRecord(journaledEntryId, _playbillSchemaName, _playbillValues);
 		}
 
 		private static void PreInitializeDefaults(Parameters values)
