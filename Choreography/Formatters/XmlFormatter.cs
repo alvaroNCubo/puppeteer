@@ -74,15 +74,16 @@ namespace Choreography.Formatters
 			}
 		}
 
-		private static readonly CultureInfo USculture = new CultureInfo("en-US");
-
-		static XmlFormatter()
-		{
-			CultureInfo.DefaultThreadCurrentCulture = USculture;
-			CultureInfo.DefaultThreadCurrentUICulture = USculture;
-		}
+		// Every rendering below names InvariantCulture: the formats this sink emits
+		// are the framework's, so they are stated here rather than left to the
+		// culture the host runs under. The formats were already named -- what stood
+		// here was an assignment to DefaultThreadCurrent*Culture that re-decided the
+		// whole process's culture as a side effect of loading a type, and that could
+		// not run at all on a runtime built without globalization data.
 
 		// ── Pool lifecycle ─────────────────────────────────────────────────
+
+		public string MediaType => "application/xml";
 
 		public IOutputFormatter CreateNew() => new XmlFormatter();
 
@@ -513,7 +514,7 @@ namespace Choreography.Formatters
 					: dt.ToString("MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture);
 				sink.Append(s);
 			}
-			else AppendEscapedText(value.ToString());
+			else AppendEscapedText(Convert.ToString(value, CultureInfo.InvariantCulture));
 		}
 
 		// ── Field (fallback runtime-dispatch) ──────────────────────────────

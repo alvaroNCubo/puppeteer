@@ -13,7 +13,7 @@ using Puppeteer.EventSourcing.Playbill;
 
 namespace Choreography.Theater
 {
-    public class PerformanceV2 : Performance
+    public partial class PerformanceV2 : Performance
     {
         private readonly ActorV2 actorV2;
         private IOutputFormatter formatterPrototype;  // null = default JsonFormatter
@@ -44,9 +44,6 @@ namespace Choreography.Theater
         private Playbill playbill;
         private string currentPlaybillSchemaName;
 
-        // Source of audit records a CarryPlaybill shadow copies (null = audit-off).
-        protected override Playbill ShadowPlaybillSource => playbill;
-
         // Convenience: if the caller does not provide libraries, the assembly from
         // which the ctor was invoked is assumed. Useful when domain and interface live in
         // the same project. The idiomatic path is to pass the domain DLLs explicitly
@@ -67,7 +64,7 @@ namespace Choreography.Theater
         public PerformanceV2(PerformanceV1 source) : base(source)
         {
             actorV2 = new ActorV2(source.GetActorV1());
-            hook = new StageHook(actorV2);
+            hook = new StageManagerHook(actorV2);
             ActorInstance = actorV2;
             ForbidCastOnlyReactions();
         }
@@ -81,7 +78,7 @@ namespace Choreography.Theater
         /// resulting state and render in this wrapper's format.
         ///
         /// <para>
-        /// The shared references are the actorV2 handle, the StageHook
+        /// The shared references are the actorV2 handle, the StageManagerHook
         /// (which owns the Diary, lock, and reactions), and the storage
         /// configuration. This wrapper does NOT own those — disposing it
         /// must NOT dispose the source.
@@ -187,7 +184,15 @@ namespace Choreography.Theater
             LastActivity = DateTime.Now;
             using (FormatterContext.Push(formatterPrototype))
             {
-                return hook.PerformCmd(script, DateTime.Now, ip, user);
+                try
+                {
+                    return hook.PerformCmd(script, DateTime.Now, ip, user);
+                }
+                catch (Exception failure)
+                {
+                    actorV2.ReportFailure(failure, string.Empty, script, isQuery: false, parameters: null, playbillValues: null);
+                    throw;
+                }
             }
         }
 
@@ -198,7 +203,15 @@ namespace Choreography.Theater
             LastActivity = DateTime.Now;
             using (FormatterContext.Push(formatterPrototype))
             {
-                return hook.PerformCmd(script);
+                try
+                {
+                    return hook.PerformCmd(script);
+                }
+                catch (Exception failure)
+                {
+                    actorV2.ReportFailure(failure, string.Empty, script, isQuery: false, parameters: null, playbillValues: null);
+                    throw;
+                }
             }
         }
 
@@ -212,7 +225,15 @@ namespace Choreography.Theater
             var p = new Parameters();
             using (FormatterContext.Push(formatterPrototype))
             {
-                return hook.PerformQry(script, p);
+                try
+                {
+                    return hook.PerformQry(script, p);
+                }
+                catch (Exception failure)
+                {
+                    actorV2.ReportFailure(failure, string.Empty, script, isQuery: true, parameters: null, playbillValues: null);
+                    throw;
+                }
             }
         }
 
@@ -385,6 +406,21 @@ namespace Choreography.Theater
             // role's topic and routes by message name to the mapped command).
             string topic = bindings.Resolve(role, null);
             return new ToldListener(this, broker, topic, role, actorV2.Handler.Logger);
+        }
+
+        // Listen as ONE instance of a role: `tell M to Role('x')` is taken by the
+        // listener of instance 'x' alone. The role's topic is shared by all its
+        // instances, so a tell addressed to another instance, or to none, is neither
+        // applied nor acknowledged here.
+        public ToldListener ListenAs(string role, string instance, TellBindingTable bindings, IMessageBroker broker)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(role);
+            ArgumentException.ThrowIfNullOrWhiteSpace(instance);
+            if (bindings == null) throw new ArgumentNullException(nameof(bindings));
+            if (broker == null) throw new ArgumentNullException(nameof(broker));
+
+            string topic = bindings.Resolve(role, null);
+            return new ToldListener(this, broker, topic, role, instance, actorV2.Handler.Logger);
         }
 
         // ── Output target (push channel, Paper 9) ──────────────────────────

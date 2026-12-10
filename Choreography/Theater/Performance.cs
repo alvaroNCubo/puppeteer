@@ -7,13 +7,12 @@ using Choreography.Dispatch;
 using Choreography.Saga;
 using Puppeteer;
 using Puppeteer.EventSourcing.Follower;
-using Puppeteer.EventSourcing.Playbill;
 
 namespace Choreography.Theater
 {
     public abstract class Performance : IDisposable
     {
-        protected StageHook hook;
+        protected StageManagerHook hook;
         // Storage config — protected so subclasses (PerformanceV2) can construct
         // their own auxiliary stores (e.g. Playbill) using the same connection.
         protected DatabaseType dbType;
@@ -27,13 +26,19 @@ namespace Choreography.Theater
         private Dispatch.Dispatch dispatch;
         private readonly List<SagaDefinition> sagas = new List<SagaDefinition>();
         private SagaStepJournal sagaStepJournal;
-        private KeyLock sagaKeyLock;
 
-        // Gate used by Dispatch workers. Reset while the actor is a follower or
-        // during red-black handover; Set when the actor is alive and can process
-        // external events. Primary actors come up with the gate Set in Start().
-        // Followers keep it Reset until UnlockAndRunAlive completes handover.
+        // Readiness gate for hosts that wait for the handover (WaitUntilAlive /
+        // WaitUntilAliveAsync). Reset while the actor is a follower or during red-black
+        // handover; Set when the actor is alive and can process external events.
+        // Primary actors come up with the gate Set in Start(). Followers keep it Reset
+        // until UnlockAndRunAlive completes handover. Dispatch does not wait on it: it
+        // refuses work while the actor is not alive.
         private readonly ManualResetEventSlim aliveGate = new ManualResetEventSlim(false);
+
+        // How long WaitUntilAliveAsync yields between readings. Short enough that a host
+        // starts serving promptly after the handover, long enough that the wait costs
+        // nothing next to the rehydration it is waiting for.
+        private static readonly TimeSpan ALIVE_POLL_INTERVAL = TimeSpan.FromMilliseconds(25);
 
         public string Name { get; }
         internal DateTime LastActivity { get; set; }
@@ -72,7 +77,7 @@ namespace Choreography.Theater
             Name = actorName;
             LibraryAssemblies = libraryAssemblies;
             ActorInstance = CreateActor(actorName);
-            hook = new StageHook(ActorInstance);
+            hook = new StageManagerHook(ActorInstance);
             LastActivity = DateTime.Now;
         }
 
@@ -119,6 +124,17 @@ namespace Choreography.Theater
             if (started)
                 throw new InvalidOperationException("Performance is already started.");
 
+            // Readiness fence: a follower is rehydrated (transition reaches Recovered)
+            // but must not serve until the handover. The gate lives in the core so
+            // IsAlive is single-sourced across layers instead of Performance tracking
+            // handover state in parallel (which let the core report a fenced replica
+            // as alive during the whole catch-up window). Set BEFORE the storage is
+            // initialized: the fence is also what tells the replay that a source is
+            // still delivering verdicts, so a failure the plane cannot yet account for
+            // is awaited until the handover rather than treated as a divergence. The
+            // bulk rehydration is part of that replay.
+            hook.Fenced = asFollower;
+
             hook.InitializeStorage(dbType, connectionString);
             this.isFollower = asFollower;
             started = true;
@@ -129,13 +145,6 @@ namespace Choreography.Theater
             // follower DOES execute the tell and DOES dispatch the envelope via
             // Transport; only the journal write is omitted.
             hook.SuppressReactionJournaling = asFollower;
-
-            // Readiness fence: a follower is rehydrated (transition reaches Recovered)
-            // but must not serve until the handover. The gate lives in the core so
-            // IsAlive is single-sourced across layers instead of Performance tracking
-            // handover state in parallel (which let the core report a fenced replica
-            // as alive during the whole catch-up window).
-            hook.Fenced = asFollower;
 
             // ReactionActivation gate: the Theater Performance acts as
             // director/primary when it is NOT a follower. The provider is live: it reads
@@ -165,6 +174,22 @@ namespace Choreography.Theater
             aliveGate.Wait(ct);
         }
 
+        // The sibling of WaitUntilAlive for a host that has no second thread. Parking on
+        // the gate there blocks the only thread there is -- which is also the only thread
+        // that could ever open it -- so the wait has to YIELD instead of block, and comes
+        // back to ask again. It polls rather than awaiting a signal on purpose: the flag
+        // it reports is derived (started AND the core's gate), so a signal raised at the
+        // gate could hand control back while readiness is still false, and a waiter that
+        // then loops on an already-raised signal would spin. Asking again after a short
+        // yield cannot spin and needs nothing kept in sync.
+        public async Task WaitUntilAliveAsync(CancellationToken ct = default)
+        {
+            while (!IsAlive)
+            {
+                await Task.Delay(ALIVE_POLL_INTERVAL, ct).ConfigureAwait(false);
+            }
+        }
+
         private void StartCuedReactions()
         {
             var cuedReactions = ActorInstance.Reactions.CuedReactions;
@@ -184,6 +209,26 @@ namespace Choreography.Theater
                 PerformanceTracer.Instance.AttachToReaction(Name, reaction);
 
                 var ct = reactionsCts.Token;
+
+                // A Cue is ARMED by Execute and then carried by the journal itself.
+                //
+                // Where the runtime has worker threads, Execute does NOT return -- it ends in
+                // the push loop -- so it is handed a task of its own and the loop is what
+                // holds the observation open. Where there are none, Execute arms, catches up
+                // and returns, and handing THAT to a task would be handing it to nobody: the
+                // task is queued to a scheduler with no thread to give it, so the reaction
+                // would never be armed and nothing anywhere would say so.
+                //
+                // Which of the two it is, is the REACTION's answer, not a second decision
+                // taken here. Two independent switches could disagree, and the disagreement
+                // that matters would park this Start on a push loop that never ends.
+                if (reaction.ReducesCueInline)
+                {
+                    reaction.Execute(ReactionExecutionMode.Continuous, ct);
+                    System.Diagnostics.Debug.WriteLine($"[Performance] Armed cued reaction '{reaction.Name}' for '{Name}' on the calling thread");
+                    continue;
+                }
+
                 var task = Task.Run(() => reaction.Execute(ReactionExecutionMode.Continuous, ct));
                 reactionTasks.Add(task);
 
@@ -223,52 +268,6 @@ namespace Choreography.Theater
             hook.CatchUpFromJournal(targetEntryId);
         }
 
-        // Shadow Replay — S1 (handoff_shadow_S1_implementation.md / design §3.0).
-        // Performance facade: produces a ShadowPerformance that HOSTS (by
-        // composition, NOT inheritance) a shadow of this Performance's actor. The
-        // shadow reads the real journal (replay) but writes to its own storage and
-        // produces zero external effect. ShadowPerformance is a type DISTINCT from
-        // Performance — the compiler prevents a shadow from silently substituting
-        // a real Performance.
-        public ShadowPerformance Shadow(Puppeteer.ShadowConfig cfg)
-        {
-            if (cfg == null) throw new ArgumentNullException(nameof(cfg));
-            if (!storageConfigured)
-                throw new InvalidOperationException("Storage not configured. Call ConfigureStorage before Shadow.");
-
-            // Opt-in playbill carry (default off). Validate BEFORE building the shadow so
-            // a misconfiguration does not leave an orphaned shadow actor/storage behind.
-            Playbill carrySource = null;
-            if (cfg.CarryPlaybill)
-            {
-                carrySource = ShadowPlaybillSource;
-                if (carrySource == null)
-                    throw new InvalidOperationException(
-                        "ShadowConfig.CarryPlaybill was requested, but this Performance declares no Playbill " +
-                        "schema (no .Playbill(...) call), so there is no audit metadata to carry. Declare a " +
-                        "Playbill on the primary before shadowing, or leave CarryPlaybill = false (the default).");
-            }
-
-            Puppeteer.Shadow shadow = ActorInstance.Shadow(cfg);
-            var shadowPerformance = new ShadowPerformance(shadow);
-
-            // The shadow gets its OWN playbill store (shadow name + shadow storage — never
-            // the primary's); SyncUntil copies the primary's schemas + records up to the
-            // replay ceiling into it.
-            if (carrySource != null)
-            {
-                var target = new Playbill(cfg.ShadowStorageType, cfg.ShadowStorageConnection, shadow.Actor.Name, hook.Logger);
-                shadowPerformance.EnablePlaybillCarry(carrySource, target);
-            }
-
-            return shadowPerformance;
-        }
-
-        // The Playbill whose audit records a shadow copies when CarryPlaybill is on.
-        // null on the base and on any Performance that declared no Playbill schema;
-        // V1/V2 override to expose their own playbill.
-        protected virtual Playbill ShadowPlaybillSource => null;
-
         // Distill: physically materializes the elisions accumulated in the journal of
         // the actor hosted by this Performance. Operational/administrative — corresponds
         // to the Performance verb. The declarative equivalent in V2 (metadata.Distill()
@@ -291,9 +290,10 @@ namespace Choreography.Theater
             var options = new DispatchOptions();
             configure?.Invoke(options);
 
-            dispatch = new Dispatch.Dispatch(actorV2, options, ct => aliveGate.Wait(ct));
+            // Readiness comes from hook.IsAlive, so no layer can disagree with the core
+            // about "ready to serve".
+            dispatch = new Dispatch.Dispatch(actorV2, options, () => IsAlive);
             sagaStepJournal = new SagaStepJournal();
-            sagaKeyLock = new KeyLock();
             return dispatch;
         }
 
@@ -304,21 +304,18 @@ namespace Choreography.Theater
             if (dispatch == null)
                 throw new InvalidOperationException("CreateDispatch must be called before DefineSaga");
 
-            var saga = new SagaDefinition(name, dispatch, sagaStepJournal, sagaKeyLock);
+            var saga = new SagaDefinition(name, dispatch, sagaStepJournal);
             sagas.Add(saga);
             return saga;
         }
 
         public void Dispose()
         {
-            // Release any Dispatch workers waiting on the gate so they can exit cleanly.
+            // Release any host waiting for the handover so it can exit cleanly.
             aliveGate.Set();
 
             dispatch?.Dispose();
             dispatch = null;
-
-            sagaKeyLock?.Dispose();
-            sagaKeyLock = null;
             sagas.Clear();
 
             if (reactionsCts != null)
