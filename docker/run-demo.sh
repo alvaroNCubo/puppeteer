@@ -6,7 +6,7 @@
 # screencast material for the analog Usher hop video.
 #
 # Prerequisites:
-#   - dotnet 9 SDK on the host (to publish PuppeteerHost)
+#   - dotnet 10 SDK on the host (to publish PuppeteerHost)
 #   - docker + docker compose plugin
 #   - bash 4+ (run via WSL/Git Bash on Windows)
 #
@@ -88,7 +88,7 @@ dotnet publish "$REPO_ROOT/PuppeteerHost/PuppeteerHost.csproj" \
 #    stdout, then extract the share-links via the BEGIN/END fences.
 # -----------------------------------------------------------------------------
 
-CLI_DIR="$REPO_ROOT/PuppeteerCli/bin/Debug/net9.0"
+CLI_DIR="$REPO_ROOT/PuppeteerCli/bin/Debug/net10.0"
 CLI_EXE="$CLI_DIR/puppeteer"
 [ -x "$CLI_EXE" ] || CLI_EXE="$CLI_DIR/puppeteer.exe"
 

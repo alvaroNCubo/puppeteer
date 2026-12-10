@@ -1,23 +1,18 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    Paper 7 Phase 2 CLI: the "Rubicon-equivalent" issuer that emits
-    onboarding share-links for Docker hosts. Designed to run on an
-    operator's laptop, emit a QR-friendly string, complete the
-    F1-F5 Usher handshake with one or more Kora-equivalents
-    (PuppeteerHost containers), and then exit.
+    Paper 7 CLI: the ContactSecret-equivalent issuer that emits onboarding
+    share-links for containerized hosts. Designed to run on an operator's
+    machine, emit a QR-friendly string, complete the F1-F5 Usher handshake
+    with one or more Stages (PuppeteerHost containers), and then exit.
 
-    See notes/paper7_phase1_results.md for context. Phase 2's analog
-    Usher hop performs the QR transport step (print, photograph, OCR
-    to container) outside any wire; this CLI does the digital half.
-
-    Sits outside Puppeteer.sln by convention, matching the
-    UnitTestEShopOnPuppeteer / UnitTestPaper7EShop layout.
+    The analog Usher hop performs the QR transport step (print, photograph,
+    OCR to container) outside any wire; this CLI does the digital half.
   -->
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>disable</Nullable>
@@ -29,6 +24,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Puppeteer\Puppeteer.csproj" />
     <ProjectReference Include="..\Choreography\Choreography.csproj" />
+    <ProjectReference Include="..\Ncubo.Puppeteer.Adapters.Sockets\Ncubo.Puppeteer.Adapters.Sockets.csproj" />
   </ItemGroup>
 
 </Project>

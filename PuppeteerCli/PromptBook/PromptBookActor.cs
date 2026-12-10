@@ -57,7 +57,7 @@ namespace PuppeteerCli.PromptBook
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(target);
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(mode);
 
-			actor.Using("{ t = target; m = mode; }")
+			actor.Using("{ var t = target; var m = mode; }")
 			     .WithParameters(p =>
 			     {
 			         p["target", typeof(string)] = target;
@@ -73,7 +73,7 @@ namespace PuppeteerCli.PromptBook
 		{
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(reason);
 
-			actor.Using("{ r = reason; }")
+			actor.Using("{ var r = reason; }")
 			     .WithParameters(p =>
 			     {
 			         p["reason", typeof(string)] = reason;

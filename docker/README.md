@@ -58,7 +58,7 @@ operationally:
    ```
 2. Operator starts the CLI:
    ```
-   ./PuppeteerCli/bin/Debug/net9.0/puppeteer issue-invitation \
+   ./PuppeteerCli/bin/Debug/net10.0/puppeteer issue-invitation \
        --listen    https://0.0.0.0:5443/ \
        --advertise https://host.docker.internal:5443/ \
        --count 2 --ttl-minutes 30

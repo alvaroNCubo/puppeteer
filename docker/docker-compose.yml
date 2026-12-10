@@ -1,6 +1,6 @@
 # Paper 7 Phase 2 — THREE-node Choreography topology over real TLS.
 #
-# Per the Paper 7 thesis (PM addendum 2026-05-16, signed by Alvaro):
+# Per the Paper 7 thesis (addendum 2026-05-16):
 # the demo is THREE RSM peers (not two). The host-side CLI is a
 # membership authority, NOT a peer (D2). To honour the "tres nodos" of
 # the thesis, the cross-container row of the 2×2 matrix runs three

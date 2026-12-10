@@ -51,7 +51,6 @@ namespace PuppeteerCli
 			// ── verbs ──────────────────────────────────────────────────────
 			f.BeginCollection();
 			EmitAttachTxt(f);
-			EmitAttachPrimary(f);
 			EmitDescribe(f);
 			EmitElide(f);
 			EmitShowEntry(f);
@@ -125,22 +124,9 @@ namespace PuppeteerCli
 			f.Field("optionalFlags", "--actor-name <name>, --libraries <dll[,dll]>, --prompt-book <dir>");
 			f.Field("defaults", "actor-name = basename of --txt; libraries = *.dll in directory of --txt");
 			f.Field("notes",
-				"The .txt file IS the canonical journal. No Shadow. Each PerformCommand " +
+				"The .txt file IS the canonical journal. Each PerformCommand " +
 				"appends one line; queries leave no trace. Reactions are runtime-only " +
 				"(lost between sessions). Minimum invocation: `puppeteer attach --txt foo.txt`.");
-			f.EndCollectionItem();
-		}
-
-		private static void EmitAttachPrimary(ToonFormatter f)
-		{
-			f.BeginCollectionItem();
-			f.Field("name", "attach --primary");
-			f.Field("summary", "Shadow-isolated session against a FileSystem primary journal.");
-			f.Field("requiredFlags", "--primary <conn>, --actor-name <name>, --snapshot");
-			f.Field("optionalFlags", "--libraries <dll[,dll]>, --prompt-book <dir>");
-			f.Field("notes",
-				"--snapshot is required (only mode today; --live arrives later). The shadow " +
-				"is in-memory and discarded at exit; the primary's journal stays untouched.");
 			f.EndCollectionItem();
 		}
 

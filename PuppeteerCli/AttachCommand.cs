@@ -14,13 +14,10 @@ namespace PuppeteerCli
 	// puppeteer attach — the CLI's long-lived phase.
 	//
 	// Unlike the one-shot verbs (show entry / show action), attach opens a
-	// hydrated SESSION: it builds the primary actor, creates an isolated Shadow,
-	// replays the primary's journal up to the head, and enters a REPL that keeps
-	// the hydration alive while the AI operates. Each session is journaled in the
-	// PromptBook (the CLI's own actor) — open at start, close at exit.
-	//
-	// Isolation by construction: EVERYTHING the REPL executes lands on the shadow.
-	// The primary's journal stays intact. The AI is free to make mistakes.
+	// hydrated SESSION: it opens the actor over a PlainText journal, rehydrates it
+	// up to the head, and enters a REPL that keeps the hydration alive while the AI
+	// operates. Each session is journaled in the PromptBook (the CLI's own actor) —
+	// open at start, close at exit.
 	//
 	// Layer 2 (signed 2026-06-01): the REPL only supports meta-verbs (exit / help).
 	// DSL execution (print / cmd / blocks) arrives in Layer 3. End-to-end with a
@@ -53,106 +50,13 @@ namespace PuppeteerCli
 				return 1;
 			}
 
-			return parsed.Mode == AttachMode.Txt
-				? RunTxtMode(parsed, input, stdout, diagnostic)
-				: RunPrimaryMode(parsed, input, stdout, diagnostic);
+			return RunTxtMode(parsed, input, stdout, diagnostic);
 		}
 
-		// Primary mode: Shadow-isolated against a FileSystem primary journal. The
-		// shadow is the operator's playground; the primary stays untouched.
-		private static int RunPrimaryMode(AttachArgs parsed, TextReader input, TextWriter stdout, TextWriter diagnostic)
-		{
-			Assembly[] libraries;
-			try
-			{
-				libraries = LoadLibraries(parsed.LibrariesArg, diagnostic);
-			}
-			catch (Exception ex)
-			{
-				diagnostic.WriteLine($"Error loading libraries: {ex.Message}");
-				return 1;
-			}
-
-			ActorV2 primary = libraries.Length > 0
-				? new ActorV2(parsed.ActorName, libraries)
-				: new ActorV2(parsed.ActorName);
-
-			diagnostic.WriteLine($"[puppeteer] Hydrating primary from {parsed.PrimaryConnection}...");
-			try
-			{
-				primary.ConfigureStorage(DatabaseType.FileSystem, parsed.PrimaryConnection);
-			}
-			catch (Exception ex)
-			{
-				diagnostic.WriteLine($"Error hydrating primary: {ex.Message}");
-				return 1;
-			}
-
-			long head = primary.CurrentEntryId;
-			diagnostic.WriteLine($"[puppeteer] Primary head = {head}.");
-
-			string shadowId = ShortGuid();
-			var cfg = new ShadowConfig(
-				id: shadowId,
-				shadowStorageType: DatabaseType.IN_MEMORY,
-				shadowStorageConnection: "memory",
-				mode: ShadowMode.PointInTime);
-
-			Shadow shadow;
-			try
-			{
-				shadow = primary.Shadow(cfg);
-			}
-			catch (Exception ex)
-			{
-				diagnostic.WriteLine($"Error creating shadow: {ex.Message}");
-				return 1;
-			}
-
-			diagnostic.WriteLine($"[puppeteer] Shadow created: {shadow.Actor.Name}");
-
-			try
-			{
-				shadow.SyncUntil(head);
-			}
-			catch (Exception ex)
-			{
-				diagnostic.WriteLine($"Error syncing shadow: {ex.Message}");
-				shadow.Dispose();
-				return 1;
-			}
-
-			diagnostic.WriteLine($"[puppeteer] Shadow synced to entry {head}. Hydration complete.");
-
-			using var promptBook = new PromptBookActor(parsed.PromptBookOverride);
-			promptBook.OpenSession(parsed.ActorName, "snapshot");
-			diagnostic.WriteLine("[puppeteer] PromptBook session opened.");
-			diagnostic.WriteLine("[puppeteer] Type 'help' for commands. 'exit' or EOF to quit.");
-
-			string exitReason = "unknown";
-			try
-			{
-				exitReason = Repl((ActorV2)shadow.Actor, parsed.ActorName, shadowId, input, stdout, diagnostic);
-			}
-			catch (Exception ex)
-			{
-				exitReason = "error:" + ex.GetType().Name;
-				diagnostic.WriteLine($"[puppeteer] REPL crashed ({ex.GetType().Name}): {ex.Message}");
-			}
-			finally
-			{
-				promptBook.CloseSession(exitReason);
-				shadow.Dispose();
-				diagnostic.WriteLine($"[puppeteer] PromptBook session ended ({exitReason}). Shadow discarded.");
-			}
-			return 0;
-		}
-
-		// PlainText mode: the .txt file IS the canonical journal. No Shadow — the
-		// human/AI authoring is the truth. Every PerformCommand appends one line.
+		// PlainText mode: the .txt file IS the canonical journal — the human/AI
+		// authoring is the truth. Every PerformCommand appends one line.
 		// Reactions are runtime-only (the InMemory auxiliary stores), lost between
-		// sessions. Use the primary FS mode for workloads that need persisted
-		// reactions or distributed replication.
+		// sessions.
 		private static int RunTxtMode(AttachArgs parsed, TextReader input, TextWriter stdout, TextWriter diagnostic)
 		{
 			Assembly[] libraries;
@@ -217,15 +121,10 @@ namespace PuppeteerCli
 
 		// ── Parsing ─────────────────────────────────────────────────────────
 
-		private enum AttachMode { Primary, Txt }
-
 		private sealed class AttachArgs
 		{
-			public AttachMode Mode;
-			public string PrimaryConnection;
 			public string TxtPath;
 			public string ActorName;
-			public bool Snapshot;
 			public string LibrariesArg;
 			public string PromptBookOverride; // null => default %LOCALAPPDATA% path
 		}
@@ -237,10 +136,6 @@ namespace PuppeteerCli
 			{
 				switch (args[i])
 				{
-					case "--primary":
-						if (++i >= args.Length) throw new LanguageException("--primary requires a connection string");
-						result.PrimaryConnection = args[i];
-						break;
 					case "--txt":
 						if (++i >= args.Length) throw new LanguageException("--txt requires a file path");
 						result.TxtPath = args[i];
@@ -248,9 +143,6 @@ namespace PuppeteerCli
 					case "--actor-name":
 						if (++i >= args.Length) throw new LanguageException("--actor-name requires a name");
 						result.ActorName = args[i];
-						break;
-					case "--snapshot":
-						result.Snapshot = true;
 						break;
 					case "--libraries":
 						if (++i >= args.Length) throw new LanguageException("--libraries requires a path or comma-separated list");
@@ -265,31 +157,14 @@ namespace PuppeteerCli
 				}
 			}
 
-			bool hasPrimary = !string.IsNullOrWhiteSpace(result.PrimaryConnection);
-			bool hasTxt = !string.IsNullOrWhiteSpace(result.TxtPath);
+			if (string.IsNullOrWhiteSpace(result.TxtPath))
+				throw new LanguageException("--txt <file> (the PlainText journal) is required.");
 
-			if (hasPrimary && hasTxt)
-				throw new LanguageException("--primary and --txt are mutually exclusive; choose one.");
-			if (!hasPrimary && !hasTxt)
-				throw new LanguageException("Either --primary <connection> (Shadow mode) or --txt <file> (PlainText scratch mode) is required.");
-
-			if (hasTxt)
-			{
-				result.Mode = AttachMode.Txt;
-				// Default actor-name from the .txt filename (sans extension) when the
-				// caller did not pass one. This is the convention-over-configuration
-				// step that makes `puppeteer attach --txt mywork.txt` a 3-token command.
-				if (string.IsNullOrWhiteSpace(result.ActorName))
-					result.ActorName = Path.GetFileNameWithoutExtension(result.TxtPath);
-				// --snapshot is not required in --txt mode (no shadow to choose).
-				return result;
-			}
-
-			result.Mode = AttachMode.Primary;
+			// Default actor-name from the .txt filename (sans extension) when the
+			// caller did not pass one. This is the convention-over-configuration
+			// step that makes `puppeteer attach --txt mywork.txt` a 3-token command.
 			if (string.IsNullOrWhiteSpace(result.ActorName))
-				throw new LanguageException("--actor-name <name> is required in --primary mode");
-			if (!result.Snapshot)
-				throw new LanguageException("--snapshot is required in --primary mode (only mode supported today; --live arrives later)");
+				result.ActorName = Path.GetFileNameWithoutExtension(result.TxtPath);
 
 			return result;
 		}
@@ -368,7 +243,7 @@ namespace PuppeteerCli
 		// Three-door dispatch (signed 2026-06-01):
 		//   - meta-verb (exit / quit / help / chronicle ...)   →  CLI meta
 		//   - line/buffer starting with `print`                →  PerformQuery, Toon to stdout
-		//   - anything else (statement or { ... })             →  PerformCommand on the shadow
+		//   - anything else (statement or { ... })             →  PerformCommand
 		//
 		// Multi-line: if a buffer opens `{` without closing it, reading continues with
 		// a secondary prompt `... > ` until the brackets balance. Strings (in single
@@ -379,9 +254,7 @@ namespace PuppeteerCli
 		// is free to make mistakes without killing the process.
 
 		// Returns the exit reason ('user-exit' / 'eof' / 'error:...') so the
-		// PromptBook can journal it in CloseSession. The actor may be a Shadow.Actor
-		// (Primary mode) or the PlainText actor directly (Txt mode); the REPL does not
-		// distinguish.
+		// PromptBook can journal it in CloseSession.
 		private static string Repl(ActorV2 actor, string actorName, string sessionTag,
 			TextReader input, TextWriter stdout, TextWriter diagnostic)
 		{
@@ -479,10 +352,6 @@ namespace PuppeteerCli
 		// Dispatches an already-closed script to the actor: Query if it starts with
 		// `print`, Command otherwise. Toon ambient active during execution. Errors log
 		// to stderr; the REPL stays alive.
-		//
-		// The actor may be a Shadow.Actor (Primary mode) or an actor over
-		// PlainText (Txt mode); the dispatch is identical — both expose the
-		// V2 API Using/PerformCommand/PerformQuery.
 		private static void DispatchDsl(ActorV2 actor, string script, TextWriter stdout, TextWriter diagnostic)
 		{
 			string trimmedStart = script.TrimStart();
@@ -523,20 +392,13 @@ namespace PuppeteerCli
 		{
 			diagnostic.WriteLine("REPL meta-verbs (AI-facing):");
 			diagnostic.WriteLine("  help                 Show this help.");
-			diagnostic.WriteLine("  exit / quit          End the session and discard the shadow.");
+			diagnostic.WriteLine("  exit / quit          End the session; the journal keeps what was journaled.");
 			diagnostic.WriteLine("  chronicle ...        (placeholder) human supervision surface — not yet implemented.");
 			diagnostic.WriteLine();
 			diagnostic.WriteLine("DSL dispatch:");
-			diagnostic.WriteLine("  print <expr> <name>; Run a PerformQuery on the shadow; emit TOON to stdout.");
-			diagnostic.WriteLine("  <stmt>; / { ... }    Run a PerformCommand on the shadow; mutates only the shadow.");
+			diagnostic.WriteLine("  print <expr> <name>; Run a PerformQuery; emit TOON to stdout. Leaves no trace.");
+			diagnostic.WriteLine("  <stmt>; / { ... }    Run a PerformCommand; appended to the journal.");
 			diagnostic.WriteLine("  Multi-line: lines inside `{ ... }` accumulate until brackets balance.");
-		}
-
-		// ── Helpers ─────────────────────────────────────────────────────────
-
-		private static string ShortGuid()
-		{
-			return Guid.NewGuid().ToString("N").Substring(0, 6);
 		}
 	}
 }

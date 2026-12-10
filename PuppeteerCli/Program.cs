@@ -111,11 +111,6 @@ namespace PuppeteerCli
             Console.WriteLine("       Auto-discovers *.dll beside the .txt for the domain. Default");
             Console.WriteLine("       --actor-name is the .txt's basename. Minimum: `attach --txt foo.txt`.");
             Console.WriteLine();
-            Console.WriteLine("  attach --primary <conn> --actor-name <name> --snapshot");
-            Console.WriteLine("         [--libraries <dll[,dll]>] [--prompt-book <dir>]");
-            Console.WriteLine("       Open a Shadow-isolated session against a FileSystem primary journal.");
-            Console.WriteLine("       --snapshot is required (only mode today; --live arrives later).");
-            Console.WriteLine();
             Console.WriteLine("  describe");
             Console.WriteLine("       Emit the full CLI surface as TOON (machine-readable). The AI's");
             Console.WriteLine("       primary onboarding command in a fresh chat.");
@@ -143,7 +138,6 @@ namespace PuppeteerCli
             Console.WriteLine();
             Console.WriteLine("Examples:");
             Console.WriteLine("  puppeteer attach --txt mywork.txt");
-            Console.WriteLine("  puppeteer attach --primary \"path=C:/journals\" --actor-name banco --snapshot");
             Console.WriteLine("  puppeteer elide --txt mywork.txt --entry 5 --backup");
             Console.WriteLine("  puppeteer describe");
             return 0;
@@ -223,7 +217,7 @@ namespace PuppeteerCli
             var completionQueue = new System.Collections.Concurrent.BlockingCollection<MembershipRecord>(
                 new System.Collections.Concurrent.ConcurrentQueue<MembershipRecord>());
             var journalWriter   = new QueueingJournalWriter(completionQueue);
-            var verifier        = new Ed25519StageSignatureVerifier();
+            var verifier        = new Ed25519StageManagerSignatureVerifier();
             var sealer          = new SealedBoxPayloadSealer();
             var encoder         = new UsherShareLinkEncoder();
 

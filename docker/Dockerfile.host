@@ -12,9 +12,9 @@
 #   cd docker && docker compose build
 #
 # Choreography requires the ASP.NET Core shared framework at runtime
-# (Kestrel TLS); the aspnet:9.0 base image carries it.
+# (Kestrel TLS); the aspnet:10.0 base image carries it.
 
-FROM mcr.microsoft.com/dotnet/aspnet:9.0
+FROM mcr.microsoft.com/dotnet/aspnet:10.0
 WORKDIR /app
 COPY build/host/ ./
 

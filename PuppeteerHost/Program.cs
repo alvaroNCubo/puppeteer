@@ -141,7 +141,7 @@ namespace PuppeteerHost
 
             // ===== 2. Build Stage with peer transport =====
 
-            var stage = StageFactory.Create<StageV2>(
+            var stage = StageManagerFactory.Create<StageManagerV2>(
                 stageId, actorName,
                 typeof(Order).Assembly,
                 typeof(OrderingFacade).Assembly);
@@ -264,13 +264,13 @@ namespace PuppeteerHost
 
             try
             {
-                return await StageOnboardingClient.JoinNetworkViaUsherAsync(
+                return await StageManagerOnboardingClient.JoinNetworkViaUsherAsync(
                     usherInvitation:  invitation.TransportInvitation,
                     invitationNonce:  invitation.Nonce,
                     deviceProfile:    new DeviceProfile(deviceName, "puppeteer-host"),
                     transport:        onboardingTransport,
-                    keyGenerator:     new Ed25519StageKeyGenerator(),
-                    signer:           new Ed25519StageSigner(),
+                    keyGenerator:     new Ed25519StageManagerKeyGenerator(),
+                    signer:           new Ed25519StageManagerSigner(),
                     payloadSealer:    new SealedBoxPayloadSealer(),
                     transientLocalId: transientLocalId,
                     ct:               ct);
@@ -284,7 +284,7 @@ namespace PuppeteerHost
         // -------------------- Symmetric pairwise fingerprint exchange --------------------
 
         private static async Task SymmetricFingerprintExchangeAsync(
-            StageV2 stage, string myId, string[] peerIds, string myFingerprint,
+            StageManagerV2 stage, string myId, string[] peerIds, string myFingerprint,
             string myAdvertiseUrl, string bootstrapDir, CancellationToken ct)
         {
             WriteAtomic(Path.Combine(bootstrapDir, $"node-{myId}-fp.txt"),  myFingerprint);
@@ -310,7 +310,7 @@ namespace PuppeteerHost
         // symmetric. The PrimaryFor / SecondaryFor predicates make the
         // delegation deterministic without any further negotiation.
         private static async Task SetupCoordMeshAsync(
-            StageV2 stage, string myId, string[] peerIds, string bootstrapDir, CancellationToken ct)
+            StageManagerV2 stage, string myId, string[] peerIds, string bootstrapDir, CancellationToken ct)
         {
             // Pre-start the listener so accepter-side calls don't race the
             // bind. WaitForConnectionAsync calls EnsureStartedAsync, so any
@@ -369,7 +369,7 @@ namespace PuppeteerHost
         //   - round 0  (initial): bootstrap (1 entry) + happy-path (7 entries) = 8 entries.
         //   - round N>0:          happy-path (7 entries).
 
-        private const string BootstrapDsl = "f = OrderingFacade();";
+        private const string BootstrapDsl = "keep f = OrderingFacade();";
 
         // Inline-mode workload. Each call to PerformCmd lands one Script
         // entry on the journal — 7 entries per round + 1 bootstrap on
@@ -397,7 +397,7 @@ namespace PuppeteerHost
         // CueEvents from colliding on the receiver's channel dictionary
         // — bug 5 of the demo-cycle hardening commit 18cbf7a.
         private const string HappyPathParametricDsl = @"
-            o = f.NewSubmittedOrder(uid, uname);
+            var o = f.NewSubmittedOrder(uid, uname);
             o.AddOrderItem(pid1, name1, price1, disc, pic, units);
             o.AddOrderItem(pid2, name2, price2, disc, pic, units);
             o.SetAwaitingValidationStatus();
@@ -427,7 +427,7 @@ namespace PuppeteerHost
             return p;
         }
 
-        private static async Task RunDirectorRoundAsync(StageV2 stage, int round,
+        private static async Task RunDirectorRoundAsync(StageManagerV2 stage, int round,
             string myId, string[] peerIds, string bootstrapDir, bool isFirstRound,
             string workloadMode, CancellationToken ct)
         {
@@ -439,7 +439,7 @@ namespace PuppeteerHost
             Console.Error.WriteLine($"[host] Round {round + 1}: promoted self to Director");
 
             // Create data-star invitations to each peer (replication + command).
-            var dataWaitTasks = new List<(string peerId, Task<IStageChannel> rep, Task<IStageChannel> cmd)>();
+            var dataWaitTasks = new List<(string peerId, Task<IStageManagerChannel> rep, Task<IStageManagerChannel> cmd)>();
             foreach (string peerId in peerIds)
             {
                 var repInv = await stage.CreateInvitationAsync(ChannelPurpose.Replication);
@@ -480,8 +480,10 @@ namespace PuppeteerHost
             }
             else
             {
+                // The first line binds the receiver the following entries use, so it declares
+                // that slot of puppet memory once, on the first round.
                 foreach (var line in HappyPathDsl)
-                    await stage.PerformCmd(line, ct);
+                    await stage.PerformCmd(isFirstRound && line == HappyPathDsl[0] ? "keep " + line : line, ct);
             }
 
             long afterThisRound = stage.CurrentEntryId;
@@ -502,7 +504,7 @@ namespace PuppeteerHost
             Console.Error.WriteLine($"[host] Round {round + 1}: stepped down");
         }
 
-        private static async Task RunCastRoundAsync(StageV2 stage, int round,
+        private static async Task RunCastRoundAsync(StageManagerV2 stage, int round,
             string myId, string directorId, string[] peerIds, string bootstrapDir,
             bool isFirstRound, CancellationToken ct)
         {
@@ -572,7 +574,7 @@ namespace PuppeteerHost
         }
 
         private static async Task WaitForEntryIdAtLeastAsync(
-            StageV2 stage, long expected, TimeSpan timeout, CancellationToken ct)
+            StageManagerV2 stage, long expected, TimeSpan timeout, CancellationToken ct)
         {
             DateTime deadline = DateTime.UtcNow + timeout;
             while (stage.CurrentEntryId < expected && DateTime.UtcNow < deadline)
