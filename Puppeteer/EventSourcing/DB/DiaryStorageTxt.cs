@@ -22,8 +22,8 @@ namespace Puppeteer.EventSourcing.DB
 	//   // Format: <dsl-script>  // id=<idRange> kind=<...> action=<N|-> at=<iso8601>
 	//   // Elided:
 	//   #
-	//   obj = Base(123);                 // id=1-2 kind=atom action=1 at=2026-06-02T14:22:08Z
-	//   obj.DoSomething();                 // id=3-4 kind=atom action=2 at=2026-06-02T14:22:09Z
+	//   obj = Base(123);                 // id=1-2 kind=atom action=1 at=2026-06-02T14:22:08.4517390-06:00
+	//   obj.DoSomething();                 // id=3-4 kind=atom action=2 at=2026-06-02T14:22:09.1043882-06:00
 	//
 	// An entry ends with `<script>  // <metadata>`. A parameter-bearing command journals
 	// a Define whose DSL body renders across MULTIPLE physical lines (`define action N
@@ -306,8 +306,11 @@ namespace Puppeteer.EventSourcing.DB
 				!keys.TryGetValue("at", out string atStr))
 				return null;
 
+			// RoundtripKind reads back exactly what FormatIso wrote, frame included. Entries
+			// written before the writer carried the frame end in 'Z' and still read as
+			// universal, so an existing journal keeps replaying with the meaning it had.
 			if (!DateTime.TryParse(atStr, CultureInfo.InvariantCulture,
-				DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTime occurredAt))
+				DateTimeStyles.RoundtripKind, out DateTime occurredAt))
 				return null;
 
 			(long firstId, long secondId) = ParseIdRange(idRange);
@@ -317,10 +320,6 @@ namespace Puppeteer.EventSourcing.DB
 			if (keys.TryGetValue("action", out string actionStr) && actionStr != "-")
 				int.TryParse(actionStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out actionId);
 
-			string exposeData = keys.TryGetValue("expose", out string expRaw) && expRaw.Length > 0
-				? UnescapeMetaValue(expRaw)
-				: null;
-
 			return new ParsedLine
 			{
 				Body = body,
@@ -329,7 +328,6 @@ namespace Puppeteer.EventSourcing.DB
 				SecondId = secondId,
 				ActionId = actionId,
 				OccurredAt = occurredAt,
-				ExposeData = exposeData,
 				ArgumentsForInvocation = keys.TryGetValue("args", out string argsStr) ? UnescapeMetaValue(argsStr) : null
 			};
 		}
@@ -337,7 +335,7 @@ namespace Puppeteer.EventSourcing.DB
 		private static Dictionary<string, string> ParseMetadata(string meta)
 		{
 			// Simple key=value pairs separated by spaces. Values may be quoted to
-			// contain spaces (only used for args and expose). Keys are lowercase.
+			// contain spaces (only used for args). Keys are lowercase.
 			var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 			int i = 0;
 			while (i < meta.Length)
@@ -406,7 +404,6 @@ namespace Puppeteer.EventSourcing.DB
 			public long SecondId;
 			public int ActionId;
 			public DateTime OccurredAt;
-			public string ExposeData;
 			public string ArgumentsForInvocation;
 
 			public IEnumerable<EventData> ProduceEvents(EventDataPool pool)
@@ -419,7 +416,6 @@ namespace Puppeteer.EventSourcing.DB
 							ev.EntryId = FirstId;
 							ev.OccurredAt = OccurredAt;
 							ev.Script = Body;
-							ev.ExposeData = ExposeData;
 							yield return ev;
 							break;
 						}
@@ -430,7 +426,6 @@ namespace Puppeteer.EventSourcing.DB
 							ev.OccurredAt = OccurredAt;
 							ev.ActionId = ActionId;
 							ev.DefineStatementText = Body;
-							ev.ExposeData = ExposeData;
 							yield return ev;
 							break;
 						}
@@ -445,7 +440,6 @@ namespace Puppeteer.EventSourcing.DB
 							// reads back for a zero-parameter Action). Rendering it as any other
 							// text would make the invocation unreadable on replay.
 							ev.Arguments = ArgumentsForInvocation ?? string.Empty;
-							ev.ExposeData = ExposeData;
 							yield return ev;
 							break;
 						}
@@ -459,7 +453,6 @@ namespace Puppeteer.EventSourcing.DB
 							define.OccurredAt = OccurredAt;
 							define.ActionId = ActionId;
 							define.DefineStatementText = Body;
-							define.ExposeData = null;
 							yield return define;
 
 							var invocation = pool.RentAction();
@@ -468,7 +461,6 @@ namespace Puppeteer.EventSourcing.DB
 							invocation.ActionId = ActionId;
 							// See the invocation case: absent `args=` is the EMPTY blob.
 							invocation.Arguments = ArgumentsForInvocation ?? string.Empty;
-							invocation.ExposeData = ExposeData;
 							yield return invocation;
 							break;
 						}
@@ -478,7 +470,7 @@ namespace Puppeteer.EventSourcing.DB
 
 		// ── Writes ──────────────────────────────────────────────────────────
 
-		protected internal override void WriteScriptEntry(long entryId, string script, DateTime now, string exposeData = null)
+		protected internal override void WriteScriptEntry(long entryId, string script, DateTime now)
 		{
 			ArgumentNullException.ThrowIfNull(script);
 
@@ -487,25 +479,24 @@ namespace Puppeteer.EventSourcing.DB
 			ev.EntryId = id;
 			ev.Script = script;
 			ev.OccurredAt = now;
-			ev.ExposeData = exposeData;
 			events.Add(ev);
 
-			AppendLine(script, $"id={id} kind=script action=- at={FormatIso(now)}" + ExposeMeta(exposeData));
+			AppendLine(script, $"id={id} kind=script action=- at={FormatIso(now)}");
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeScriptRecord(id, script, now, exposeData);
+				byte[] record = EncodeScriptRecord(id, script, now);
 				OnRecordWritten.Invoke(id, record);
 			}
 		}
 
-		protected internal override Task WriteScriptEntryAsync(long entryId, string script, DateTime now, string exposeData = null)
+		protected internal override Task WriteScriptEntryAsync(long entryId, string script, DateTime now)
 		{
-			WriteScriptEntry(entryId, script, now, exposeData);
+			WriteScriptEntry(entryId, script, now);
 			return Task.CompletedTask;
 		}
 
-		protected internal override void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal override void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			ArgumentNullException.ThrowIfNull(defineStatementText);
 
@@ -515,25 +506,24 @@ namespace Puppeteer.EventSourcing.DB
 			ev.ActionId = actionId;
 			ev.DefineStatementText = defineStatementText;
 			ev.OccurredAt = now;
-			ev.ExposeData = exposeData;
 			events.Add(ev);
 
-			AppendLine(defineStatementText, $"id={id} kind=define action={actionId} at={FormatIso(now)}" + ExposeMeta(exposeData));
+			AppendLine(defineStatementText, $"id={id} kind=define action={actionId} at={FormatIso(now)}");
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeDefineRecord(actionId, defineStatementText, id, now, exposeData);
+				byte[] record = EncodeDefineRecord(actionId, defineStatementText, id, now);
 				OnRecordWritten.Invoke(id, record);
 			}
 		}
 
-		protected internal override Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal override Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
-			WriteDefineEntry(actionId, defineStatementText, entryId, now, exposeData);
+			WriteDefineEntry(actionId, defineStatementText, entryId, now);
 			return Task.CompletedTask;
 		}
 
-		protected internal override void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments)
 		{
 			ArgumentNullException.ThrowIfNull(arguments);
 
@@ -543,25 +533,24 @@ namespace Puppeteer.EventSourcing.DB
 			ev.ActionId = actionId;
 			ev.Arguments = arguments;
 			ev.OccurredAt = now;
-			ev.ExposeData = exposeData;
 			events.Add(ev);
 
 			// For an invocation-only entry, we render `invoke action:<N>` as the body
 			// (no DSL body is available — that lives in the Define). The metadata
 			// carries the arguments.
 			string body = $"invoke action:{actionId}";
-			AppendLine(body, $"id={id} kind=invocation action={actionId} at={FormatIso(now)} args={EscapeMetaValue(arguments)}" + ExposeMeta(exposeData));
+			AppendLine(body, $"id={id} kind=invocation action={actionId} at={FormatIso(now)} args={EscapeMetaValue(arguments)}");
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeInvocationRecord(actionId, id, now, arguments, exposeData);
+				byte[] record = EncodeInvocationRecord(actionId, id, now, arguments);
 				OnRecordWritten.Invoke(id, record);
 			}
 		}
 
-		protected internal override Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments)
 		{
-			WriteInvocationEntry(actionId, entryId, now, arguments, exposeData);
+			WriteInvocationEntry(actionId, entryId, now, arguments);
 			return Task.CompletedTask;
 		}
 
@@ -569,7 +558,7 @@ namespace Puppeteer.EventSourcing.DB
 		// path (V2 porous: every user command becomes Define + first Invocation).
 		// We render ONE line: the Define body (with literals baked in) plus a
 		// metadata range id=<firstId>-<secondId>.
-		protected internal override void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
 			ArgumentNullException.ThrowIfNull(defineStatementText);
 			ArgumentNullException.ThrowIfNull(arguments);
@@ -582,7 +571,6 @@ namespace Puppeteer.EventSourcing.DB
 			define.ActionId = actionId;
 			define.DefineStatementText = defineStatementText;
 			define.OccurredAt = now;
-			define.ExposeData = null;
 			events.Add(define);
 
 			var invocation = EventDataPool.RentAction();
@@ -590,28 +578,26 @@ namespace Puppeteer.EventSourcing.DB
 			invocation.ActionId = actionId;
 			invocation.Arguments = arguments;
 			invocation.OccurredAt = now;
-			invocation.ExposeData = exposeData;
 			events.Add(invocation);
 
 			string body = ExtractAtomBody(defineStatementText);
 			string meta = $"id={firstId}-{secondId} kind=atom action={actionId} at={FormatIso(now)}";
 			if (!string.IsNullOrEmpty(arguments) && arguments != "{}")
 				meta += " args=" + EscapeMetaValue(arguments);
-			meta += ExposeMeta(exposeData);
 			AppendLine(body, meta);
 
 			if (OnRecordWritten != null)
 			{
-				byte[] defineRecord = EncodeDefineRecord(actionId, defineStatementText, firstId, now, null);
-				byte[] invocationRecord = EncodeInvocationRecord(actionId, secondId, now, arguments, exposeData);
+				byte[] defineRecord = EncodeDefineRecord(actionId, defineStatementText, firstId, now);
+				byte[] invocationRecord = EncodeInvocationRecord(actionId, secondId, now, arguments);
 				OnRecordWritten.Invoke(firstId, defineRecord);
 				OnRecordWritten.Invoke(secondId, invocationRecord);
 			}
 		}
 
-		protected internal override Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
-			WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments, exposeData);
+			WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments);
 			return Task.CompletedTask;
 		}
 
@@ -644,15 +630,17 @@ namespace Puppeteer.EventSourcing.DB
 			return id;
 		}
 
+		// OccurredAt is the ONLY source of the system parameter Now on replay, so what this
+		// renders is what a domain reads after a restart. It therefore has to reproduce the
+		// reading the engine injected live, whole: the round-trip format ("O") carries the
+		// full resolution and the frame of reference, and nothing is converted on the way
+		// out. The previous rendering lost both halves -- a second-grained format dropped the
+		// fraction, and normalizing to universal time displaced the wall clock by the local
+		// offset of the writing host, so the same entry replayed as a different hour than it
+		// ran. The value stays legible, and now legible in the frame it was taken in.
 		private static string FormatIso(DateTime dt)
 		{
-			return dt.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
-		}
-
-		private static string ExposeMeta(string exposeData)
-		{
-			if (string.IsNullOrEmpty(exposeData)) return "";
-			return " expose=" + EscapeMetaValue(exposeData);
+			return dt.ToString("O", CultureInfo.InvariantCulture);
 		}
 
 		private void AppendLine(string body, string meta)
@@ -686,7 +674,7 @@ namespace Puppeteer.EventSourcing.DB
 
 		// ── Rehydration ─────────────────────────────────────────────────────
 
-		protected internal override long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId, bool includeExposeData = false)
+		protected internal override long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId)
 		{
 			ArgumentNullException.ThrowIfNull(client);
 
@@ -746,9 +734,9 @@ namespace Puppeteer.EventSourcing.DB
 			return lastEntryId;
 		}
 
-		protected internal override Task<long> RehydrateFromEventAsync(long afterEntryId, bool includeExposeData = false)
+		protected internal override Task<long> RehydrateFromEventAsync(long afterEntryId)
 		{
-			return Task.FromResult(RehydrateFromEvent(afterEntryId, includeExposeData));
+			return Task.FromResult(RehydrateFromEvent(afterEntryId));
 		}
 
 		private EventData CloneForReplay(EventData evt)
@@ -773,7 +761,6 @@ namespace Puppeteer.EventSourcing.DB
 			}
 			clone.EntryId = evt.EntryId;
 			clone.OccurredAt = evt.OccurredAt;
-			clone.ExposeData = evt.ExposeData;
 			return clone;
 		}
 
@@ -802,11 +789,11 @@ namespace Puppeteer.EventSourcing.DB
 		private static MaterializationRecord ProjectToRecord(EventData evt)
 		{
 			if (evt is ScriptEventData s)
-				return new MaterializationRecord(s.EntryId, MaterializationRecordKind.Script, s.OccurredAt, s.Script, 0, null, null, s.ExposeData);
+				return new MaterializationRecord(s.EntryId, MaterializationRecordKind.Script, s.OccurredAt, s.Script, 0, null, null);
 			if (evt is DefineEventData d)
-				return new MaterializationRecord(d.EntryId, MaterializationRecordKind.Define, d.OccurredAt, null, d.ActionId, null, d.DefineStatementText, d.ExposeData);
+				return new MaterializationRecord(d.EntryId, MaterializationRecordKind.Define, d.OccurredAt, null, d.ActionId, null, d.DefineStatementText);
 			if (evt is ActionEventData a)
-				return new MaterializationRecord(a.EntryId, MaterializationRecordKind.Invocation, a.OccurredAt, null, a.ActionId, a.Arguments, null, a.ExposeData);
+				return new MaterializationRecord(a.EntryId, MaterializationRecordKind.Invocation, a.OccurredAt, null, a.ActionId, a.Arguments, null);
 			throw new LanguageException($"Unknown EventData kind: {evt.GetType().Name}");
 		}
 
@@ -904,7 +891,7 @@ namespace Puppeteer.EventSourcing.DB
 			}
 			if (!isGreater) return false;
 
-			eventElisionStorage.MarkEventsAsElided(eventIds, (int)reactionId, timestamp);
+			eventElisionStorage.MarkEventsAsElidedCore(eventIds, (int)reactionId, timestamp);
 			for (int seekLevel = 0; seekLevel < newCheckpoint.SeekCount; seekLevel++)
 			{
 				var (_, confirmed) = GetReactionCheckpoint(reactionId, seekLevel);

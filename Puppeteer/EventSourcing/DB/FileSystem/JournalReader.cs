@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
@@ -33,7 +33,7 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		}
 
 		internal long ReadAll(long afterEntryId, EventDataPool eventDataPool,
-			IActorEventJournalClient client, Func<bool> canContinue, bool includeExposeData = false)
+			IActorEventJournalClient client, Func<bool> canContinue)
 		{
 			if (eventDataPool == null) throw new ArgumentNullException(nameof(eventDataPool));
 			if (client == null) throw new ArgumentNullException(nameof(client));
@@ -57,7 +57,8 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 					continue;
 				}
 
-				lastProcessedEntryId = ReadSingleFile(filePath, afterEntryId, eventDataPool, client, canContinue, lastProcessedEntryId, includeExposeData);
+				bool isNewestFile = i == allEntries.Count - 1;
+				lastProcessedEntryId = ReadSingleFile(filePath, isNewestFile, afterEntryId, eventDataPool, client, canContinue, lastProcessedEntryId);
 			}
 
 			return lastProcessedEntryId;
@@ -85,8 +86,43 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			return count;
 		}
 
-		private long ReadSingleFile(string filePath, long afterEntryId, EventDataPool eventDataPool,
-			IActorEventJournalClient client, Func<bool> canContinue, long lastProcessedEntryId, bool includeExposeData = false)
+		private static JournalDamagedException Damaged(IActorEventJournalClient client, string filePath, long position, long lastIntactEntryId)
+		{
+			var damaged = new JournalDamagedException(client.ActorName, filePath, position, lastIntactEntryId);
+			DiaryStorageFileSystem.ReportJournalDamaged(client.Logger, client.ActorName, damaged);
+			return damaged;
+		}
+
+		// Whether a record that passes its checksum starts at position: what tells a record
+		// broken inside the file from one torn at its end.
+		private static bool ValidRecordStartsAt(string filePath, long position, long fileLength)
+		{
+			if (position + 4 > fileLength) return false;
+
+			using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+			{
+				fs.Seek(position, SeekOrigin.Begin);
+				byte[] lenBuf = new byte[4];
+				if (fs.ReadAtLeast(lenBuf, 4, throwOnEndOfStream: false) < 4) return false;
+
+				int recordLen = BitConverter.ToInt32(lenBuf, 0);
+				if (recordLen <= 0 || position + 4 + recordLen > fileLength) return false;
+
+				byte[] body = new byte[recordLen];
+				if (fs.ReadAtLeast(body, recordLen, throwOnEndOfStream: false) < recordLen) return false;
+
+				return BinaryEventCodec.ValidateCrc(body, recordLen);
+			}
+		}
+
+		// The journal ends where the newest file's records end: a record torn there by a crash,
+		// or still being appended, is the end of what can be read. Anywhere else a record that
+		// cannot be read is damage -- a sealed file was complete when it was sealed, and a
+		// record failing its checksum with a valid record after it was written whole and then
+		// broken -- and the journal is not read past damage: rebuilding from the records on
+		// either side of a hole would apply the later acts without the ones the hole held.
+		private long ReadSingleFile(string filePath, bool isNewestFile, long afterEntryId, EventDataPool eventDataPool,
+			IActorEventJournalClient client, Func<bool> canContinue, long lastProcessedEntryId)
 		{
 			using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, READ_BUFFER_SIZE, FileOptions.SequentialScan))
 			{
@@ -110,40 +146,60 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 				{
 					if (canContinue != null && !canContinue()) break;
 
-					int read = fs.Read(lenBuf);
-					if (read < 4) break;
+					long recordStart = pos;
+					int read = fs.ReadAtLeast(lenBuf, 4, throwOnEndOfStream: false);
+					if (read < 4)
+					{
+						if (!isNewestFile) throw Damaged(client, filePath, recordStart, lastProcessedEntryId);
+						break;
+					}
 					pos += 4;
 
 					int recordLen = BitConverter.ToInt32(lenBuf);
-					if (recordLen <= 0 || pos + recordLen > fileLength) break;
+					if (recordLen <= 0 || pos + recordLen > fileLength)
+					{
+						if (!isNewestFile) throw Damaged(client, filePath, recordStart, lastProcessedEntryId);
+						break;
+					}
 
 					byte[] recordBody = ArrayPool<byte>.Shared.Rent(recordLen);
 					try
 					{
-						read = fs.Read(recordBody, 0, recordLen);
-						if (read < recordLen) break;
+						read = fs.ReadAtLeast(recordBody.AsSpan(0, recordLen), recordLen, throwOnEndOfStream: false);
+						if (read < recordLen)
+						{
+							if (!isNewestFile) throw Damaged(client, filePath, recordStart, lastProcessedEntryId);
+							break;
+						}
 						pos += recordLen;
 
 						if (!BinaryEventCodec.ValidateCrc(recordBody, recordLen))
 						{
-							// Broken integrity: rehydration abandons the rest of the file
-							// by contract (best-effort recovery), but the event is serious. It goes to
-							// IPuppeteerLogger.Error so it is visible on stderr (ConsoleLogger
-							// default) or on the sink the host injected via Performance.Logger(...).
-							client.Logger.Error(
-								$"[REHYDRATION] CRC mismatch in file {filePath} at position {pos - recordLen}. Skipping rest of file.",
-								new System.IO.InvalidDataException("CRC mismatch detected"));
+							if (!isNewestFile || ValidRecordStartsAt(filePath, pos, fileLength))
+								throw Damaged(client, filePath, recordStart, lastProcessedEntryId);
+							// A record torn at the end of the newest file: the journal ends here.
 							break;
 						}
 
 						long entryId = BinaryEventCodec.PeekEntryId(recordBody);
 						if (entryId <= afterEntryId) continue;
-						if (skipSet.Contains(entryId)) continue;
+
+						// An elided record is not reproduced, but its seat was issued: the
+						// cursor this read hands back is "the last entry id the journal ever
+						// handed out, gaps included", not "the last entry reproduced". The
+						// actor's id counter is seeded from it, so a cursor that stops short
+						// of a seat lets the next record be born with an id the journal
+						// already holds. Elision hides an EFFECT; it never releases a seat.
+						// Same reason the Define branch below advances without dispatching.
+						if (skipSet.Contains(entryId))
+						{
+							lastProcessedEntryId = entryId;
+							continue;
+						}
 
 						bool ok = BinaryEventCodec.TryDecode(recordBody, recordLen,
 							out var eventType, out _, out var occurredAt,
 							out var content, out var actionId,
-							out var exposeDataDecoded,
 							compression, encryption, encryptionKey);
 
 						if (!ok)
@@ -155,7 +211,7 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 							// vocabulary, not effect).
 							bool okDefine = BinaryEventCodec.TryDecodeDefine(recordBody, recordLen,
 								out _, out _,
-								out int defineActionId, out string defineStatementText, out _,
+								out int defineActionId, out string defineStatementText,
 								compression, encryption, encryptionKey);
 
 							if (okDefine)
@@ -168,6 +224,10 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 							client.Logger.Error(
 								$"[REHYDRATION] Failed to decode record with entryId {entryId} in file {filePath}. Continuing.",
 								new System.IO.InvalidDataException("Record decode failed (not Script, not Define)"));
+							// Undecodable, but present: the seat is spent either way, and
+							// re-issuing it would write a second record under this id on top
+							// of one already too damaged to read.
+							lastProcessedEntryId = entryId;
 							continue;
 						}
 
@@ -177,7 +237,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 							scriptData.EntryId = entryId;
 							scriptData.OccurredAt = occurredAt;
 							scriptData.Script = content;
-							scriptData.ExposeData = includeExposeData ? exposeDataDecoded : null;
 
 							client.ReplayEvent(scriptData);
 						}
@@ -192,6 +251,8 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 								client.Logger.Error(
 									$"[REHYDRATION] Action {actionId} not known for entryId {entryId}. Skipping.",
 									new System.IO.InvalidDataException($"Orphan Invocation: actionId={actionId} entryId={entryId}"));
+								// Not dispatched, still journaled: the seat stands.
+								lastProcessedEntryId = entryId;
 								continue;
 							}
 
@@ -200,7 +261,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 							actionData.OccurredAt = occurredAt;
 							actionData.ActionId = actionId;
 							actionData.Arguments = content;
-							actionData.ExposeData = includeExposeData ? exposeDataDecoded : null;
 
 							client.ReplayEvent(actionData);
 						}

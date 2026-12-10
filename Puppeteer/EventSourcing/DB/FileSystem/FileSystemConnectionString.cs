@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 
 namespace Puppeteer.EventSourcing.DB.FileSystem
 {
@@ -52,7 +53,7 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
                     Path = value;
                 else if (key.Equals("maxFileSize", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (int.TryParse(value, out int size) && size > 0)
+                    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int size) && size > 0)
                         MaxFileSizeBytes = size;
                 }
                 else if (key.Equals("compression", StringComparison.OrdinalIgnoreCase))

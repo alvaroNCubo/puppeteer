@@ -9,8 +9,8 @@ namespace Puppeteer
 	// client that orchestrates the 4 primary-side wire verbs. Signed fluent
 	// pattern:
 	//
-	//   mirror.Sync();                       // Layer 1 — orchestrates (a) + (b).
-	//   mirror.AsProgramMirror().Sync();     // Layer 2 — orchestrates (a) + (c) + (d) + (b).
+	//   mirror.Sync(apply);                    // Layer 1 — orchestrates (a), apply, (b).
+	//   mirror.AsProgramMirror().Sync(apply);  // Layer 2 — orchestrates (a) + (c) + (d), apply, (b).
 	//
 	// Transport-agnostic Sync: the caller provides an IMaterializeSource that
 	// abstracts HTTP / in-process / loopback. MaterializeMirror only coordinates the
@@ -47,9 +47,19 @@ namespace Puppeteer
 		// not include reaction state or elision markers — the caller only receives
 		// the raw records. Useful for a destination that does NOT need to re-execute
 		// reactions locally (e.g. archive-only mirror).
-		public MirrorSyncResult Sync()
+		//
+		// Fetch, apply, confirm -- in that order. The confirmation tells the primary
+		// that this destination HOLDS the records, and the primary acts on it: Distill
+		// may remove what every destination confirmed. So it is sent only after `apply`
+		// (the caller's durable application of what was fetched) returned. An apply
+		// that throws confirms nothing and leaves the watermark where it was: the next
+		// Sync fetches the same records again, and the primary keeps them meanwhile.
+		// Confirming first let a destination that failed while applying (a disk error,
+		// a crash) leave the primary believing it held records it never stored.
+		public MirrorSyncResult Sync(Action<MirrorSyncResult> apply)
 		{
-			return SyncInternal(includeCapa2: false);
+			ArgumentNullException.ThrowIfNull(apply);
+			return SyncInternal(includeCapa2: false, apply);
 		}
 
 		// Activates Layer 2 for the next .Sync() — adds (c) + (d) to the
@@ -60,8 +70,10 @@ namespace Puppeteer
 			return new MaterializeMirrorBuilder(this);
 		}
 
-		internal MirrorSyncResult SyncInternal(bool includeCapa2)
+		internal MirrorSyncResult SyncInternal(bool includeCapa2, Action<MirrorSyncResult> apply)
 		{
+			ArgumentNullException.ThrowIfNull(apply);
+
 			long previousWatermark = watermark;
 			Stopwatch stopwatch = Stopwatch.StartNew();
 
@@ -90,6 +102,19 @@ namespace Puppeteer
 					elisionMarkers = source.ReadElidedRange(previousWatermark + 1, newHead);
 				}
 			}
+
+			// The destination applies what was fetched before anything is confirmed. The
+			// sync window measured for the labs stays fetch + confirm, as before.
+			stopwatch.Stop();
+			apply(new MirrorSyncResult(
+				records: records,
+				reactionsSnapshot: reactionsSnapshot,
+				elisionMarkers: elisionMarkers,
+				previousWatermark: previousWatermark,
+				newWatermark: newHead,
+				watermarkAdvanced: false,
+				includedCapa2: includeCapa2));
+			stopwatch.Start();
 
 			// (b) Confirm — Max-monotonic. Only if we advanced. If records is empty,
 			// there is nothing to confirm (silent no-op, natural recovery).
@@ -135,14 +160,13 @@ namespace Puppeteer
 			if (record.Script != null) bytes += record.Script.Length * 2;
 			if (record.Arguments != null) bytes += record.Arguments.Length * 2;
 			if (record.DefineStatementText != null) bytes += record.DefineStatementText.Length * 2;
-			if (record.ExposeData != null) bytes += record.ExposeData.Length * 2;
 			return bytes;
 		}
 	}
 
-	// Intermediary builder between AsProgramMirror() and Sync(). Exists so the
-	// signed D1 pattern (`mirror.AsProgramMirror().Sync()`) has the `Sync()` verb
-	// as a natural terminator, parallel to the simple `mirror.Sync()`. The
+	// Intermediary builder between AsProgramMirror() and Sync(apply). Exists so the
+	// signed D1 pattern (`mirror.AsProgramMirror().Sync(apply)`) has the `Sync` verb
+	// as a natural terminator, parallel to the simple `mirror.Sync(apply)`. The
 	// includeCapa2 flag is per-call, it does not persist in the mirror — consistent
 	// with the DistillCommand pattern.
 	public class MaterializeMirrorBuilder
@@ -155,9 +179,11 @@ namespace Puppeteer
 			this.mirror = mirror;
 		}
 
-		public MirrorSyncResult Sync()
+		// Same order as MaterializeMirror.Sync: fetch, apply, confirm.
+		public MirrorSyncResult Sync(Action<MirrorSyncResult> apply)
 		{
-			return mirror.SyncInternal(includeCapa2: true);
+			ArgumentNullException.ThrowIfNull(apply);
+			return mirror.SyncInternal(includeCapa2: true, apply);
 		}
 	}
 

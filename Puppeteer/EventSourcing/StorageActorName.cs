@@ -25,16 +25,28 @@ namespace Puppeteer.EventSourcing
 	// server" / "works as a directory on any OS, including Windows").
 	internal static class StorageActorName
 	{
-		// The longest identifier derived from the actor name is the Playbill shadow
-		// table "{name}_PlaybillRecords_new" (a +20-char suffix). MySQL caps
-		// identifiers at 64, so the bare name must leave room: 64 - 20 = 44. The
-		// cap is applied uniformly (even to diary-only actors that never grow a
-		// Playbill) so a name accepted today cannot break later when a Playbill is
-		// added to the same actor.
-		private const int MaxSqlIdentifierLength = 44;
+		// Every table beside the journal is named after the actor, so the cap is set by
+		// the longest suffix any of them appends: "{name}_EventMaterializationBuffer"
+		// (+27), ahead of the Playbill shadow "{name}_PlaybillRecords_new" (+20). MySQL
+		// caps identifiers at 64, so the bare name must leave room: 64 - 27 = 37. The cap
+		// is applied uniformly (even to an actor that never grows a Playbill or a
+		// materialization buffer) so a name accepted today cannot break later when one of
+		// those tables appears beside the same journal.
+		private const int MaxSqlIdentifierLength = 37;
 
 		private static readonly Regex SqlIdentifierPattern =
 			new Regex("^[A-Za-z][A-Za-z0-9_]*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+		// A table that lives beside the journal is named after the actor, exactly as the
+		// journal table is - see DiaryStorage for the invariant that naming protects. One
+		// helper so the two SQL backends and the lateral stores cannot drift apart.
+		internal static string TableFor(string actorName, string suffix)
+		{
+			if (string.IsNullOrWhiteSpace(actorName)) throw new LanguageException("Actor name can not be empty.");
+			ArgumentNullException.ThrowIfNull(suffix);
+
+			return actorName + "_" + suffix;
+		}
 
 		internal static void ValidateSqlIdentifier(string actorName, string backend)
 		{

@@ -36,6 +36,23 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		{
 			if (record == null) throw new ArgumentNullException(nameof(record));
 
+			// THE THIRD STATEMENT of the same invariant, and the one that catches the door
+			// being reconnected rather than reopened. The other two refuse where the local
+			// buffer is DECLARED and where its thread is STARTED; this one refuses where a
+			// record is handed over for a thread to carry. Reached only if both of those were
+			// removed or bypassed -- and what would happen then is the failure worth naming:
+			// records accumulating in a queue nobody drains, a journal accepting writes it
+			// can never replicate, and no error anywhere to read.
+			//
+			// It is the cheapest of the three to keep correct and the most expensive to be
+			// without, so it stays even though nothing should reach it.
+			if (replicationThread == null)
+				throw new LanguageException(
+					"The journal's local write buffer handed a record to a replication agent that was never " +
+					"started, so nothing will ever carry it to the canonical store. On a runtime with no worker " +
+					"threads the agent cannot start at all -- remove 'localBufferPath=' from the connection " +
+					"string and the journal writes straight to the canonical store.");
+
 			drainComplete.Reset();
 			pendingRecords.Enqueue((entryId, record));
 			signal.Set();
@@ -62,7 +79,32 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 				IsBackground = true,
 				Name = "ReplicationAgent"
 			};
-			replicationThread.Start();
+
+			// The SECOND statement of the invariant the Diary already refuses upstream, and
+			// the reason it is restated here rather than trusted: this line is what the
+			// upstream guard is protecting, so if that guard is ever moved, narrowed or
+			// removed, the failure must still say what was attempted and why it cannot be.
+			// It must never be silent, and it must never be a BCL exception about threads
+			// arriving from inside a journal constructor.
+			//
+			// The runtime is ASKED rather than probed by name: the attempt is made and its
+			// refusal is translated. A wasm build that does have worker threads therefore
+			// passes here untouched, which a probe on the runtime's name could not tell.
+			try
+			{
+				replicationThread.Start();
+			}
+			catch (PlatformNotSupportedException refusal)
+			{
+				replicationThread = null;
+				throw new LanguageException(
+					"The journal's local write buffer needs a thread of its own and this runtime refuses to start " +
+					"one. The buffer exists to return the committing thread early and let a background agent carry " +
+					"the appends to the canonical store; with no second thread there is nobody to carry them, so the " +
+					"buffered journal would accept writes it could never replicate. Remove 'localBufferPath=' from " +
+					"the connection string and the journal writes straight to the canonical store. Underlying " +
+					$"refusal: {refusal.Message}");
+			}
 		}
 
 		internal void Stop()
@@ -252,7 +294,7 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			{
 				bool okDef = BinaryEventCodec.TryDecodeDefine(body, bodyLength,
 					out _, out DateTime defineOccurredAt,
-					out int defineActionId, out string defineStatementText, out _,
+					out int defineActionId, out string defineStatementText,
 					PayloadCompression.None, EncryptionMode.None, null);
 
 				if (okDef)

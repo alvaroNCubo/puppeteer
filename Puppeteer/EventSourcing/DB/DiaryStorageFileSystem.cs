@@ -26,6 +26,20 @@ namespace Puppeteer.EventSourcing.DB
 		private readonly EventMaterializationStorageFileSystem materializationStorage;
 		private readonly object writeLock = new();
 
+		// Null until this instance first writes; released with the journal.
+		private ActorFolderLock writerClaim;
+
+		// Set by Dispose, under writeLock. The FileSystem invariant is one journal, one
+		// writer: once the writer is released the journal accepts no further records
+		// from this instance, while every read path (each opens and closes its own
+		// stream) stays valid, so introspection over an exited actor keeps working.
+		private bool released;
+		internal bool IsReleased => released;
+
+		// Set by Abandon, under writeLock, together with released: the journal was let go
+		// of because a write failed, not because the actor exited.
+		private bool abandoned;
+
 		// OnRecordWritten is declared on DiaryStorage (abstract base) so all
 		// backends — FS / SQL / InMemory — inherit the same hook. FS produces
 		// these bytes for free as part of its write path; SQL / InMemory synthesize
@@ -123,13 +137,24 @@ namespace Puppeteer.EventSourcing.DB
 			VerifyPayloadEncodingIsReadable(metaLoaded, parsedConnection);
 
 			this.journalWriter = new JournalWriter(journalDir, metadata, sparseIndex, atomicOp);
+			journalWriter.CopyLost = ReportJournalCopyLost;
 
 			// index.bin is a hint, not an authority: it is persisted every
 			// PERSIST_METADATA_INTERVAL writes while every record is flushed durably, so
 			// the index that just loaded can lag the journal files. Initialize reconciles
 			// it against them and reports whether it had to heal it; persist the corrected
 			// index right away so the next open starts from a consistent hint.
-			if (journalWriter.Initialize())
+			bool indexHealed;
+			try
+			{
+				indexHealed = journalWriter.Initialize();
+			}
+			catch (JournalDamagedException damaged)
+			{
+				ReportJournalDamaged(Logger, Name, damaged);
+				throw;
+			}
+			if (indexHealed)
 				sparseIndex.Save();
 
 			// Verify and correct potentially stale TotalEventCount and TotalNonSkippedCount.
@@ -231,15 +256,16 @@ namespace Puppeteer.EventSourcing.DB
 					+ $"'{FileSystemConnectionString.ENCRYPTION_KEY_SETTING}=<base64 32-byte key>' to the connection string.");
 		}
 
-		protected internal override Task<long> RehydrateFromEventAsync(long afterEntryId, bool includeExposeData = false)
+		protected internal override Task<long> RehydrateFromEventAsync(long afterEntryId)
 		{
-			return Task.Run(() => RehydrateFromEvent(afterEntryId, includeExposeData));
+			return Task.Run(() => RehydrateFromEvent(afterEntryId));
 		}
 
-		protected internal override long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId, bool includeExposeData = false)
+		protected internal override long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId)
 		{
 			ArgumentNullException.ThrowIfNull(client);
 
+			elisionStorage.ConsolidatePending();
 			var skipSet = skipStore.Load();
 
 			var reader = new JournalReader(journalDir, sparseIndex, skipSet,
@@ -266,7 +292,7 @@ namespace Puppeteer.EventSourcing.DB
 			if (client.CanContinueReplay(lastEntryId))
 			{
 				lastEntryId = reader.ReadAll(afterEntryId, EventDataPool, client,
-					() => client.CanContinueReplay(lastEntryId), includeExposeData);
+					() => client.CanContinueReplay(lastEntryId));
 			}
 
 			client.EndJournalReplay(forcedToEnd: !client.CanContinueReplay(lastEntryId));
@@ -274,18 +300,18 @@ namespace Puppeteer.EventSourcing.DB
 			return lastEntryId;
 		}
 
-		protected internal override void WriteScriptEntry(long entryId, string script, DateTime now, string exposeData = null)
+		protected internal override void WriteScriptEntry(long entryId, string script, DateTime now)
 		{
 			if (script == null) throw new ArgumentNullException(nameof(script));
 
 			byte[] record;
 			lock (writeLock)
 			{
+				ClaimWriter();
 				record = BinaryEventCodec.EncodeScriptEvent(entryId, now, script,
 					(PayloadCompression)metadata.CompressionFlag,
 					(EncryptionMode)metadata.EncryptionFlag,
-					encryptionKey,
-					exposeData: exposeData);
+					encryptionKey);
 
 				journalWriter.AppendRecord(record, entryId);
 				PersistMetadataPeriodically();
@@ -295,9 +321,9 @@ namespace Puppeteer.EventSourcing.DB
 			OnRecordWritten?.Invoke(entryId, record);
 		}
 
-		protected internal override async Task WriteScriptEntryAsync(long entryId, string script, DateTime now, string exposeData = null)
+		protected internal override async Task WriteScriptEntryAsync(long entryId, string script, DateTime now)
 		{
-			await Task.Run(() => WriteScriptEntry(entryId, script, now, exposeData));
+			await Task.Run(() => WriteScriptEntry(entryId, script, now));
 		}
 
 		// Phase 6 of the Action refactor: dropped WriteActionEntry +
@@ -311,6 +337,7 @@ namespace Puppeteer.EventSourcing.DB
 
 			lock (writeLock)
 			{
+				ClaimWriter();
 				journalWriter.AppendRecord(record, entryId);
 				PersistMetadataPeriodically();
 			}
@@ -338,18 +365,18 @@ namespace Puppeteer.EventSourcing.DB
 		// JournalReader skips Define records silently during replay (TryDecode returns
 		// false on Define, see BinaryEventCodec). Phase 5 turns the skip into a real
 		// dispatch once the cutover (Phase 4) flips the live caller.
-		protected internal override void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal override void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			if (defineStatementText == null) throw new ArgumentNullException(nameof(defineStatementText));
 
 			byte[] record;
 			lock (writeLock)
 			{
+				ClaimWriter();
 				record = FileSystem.BinaryEventCodec.EncodeDefineEvent(entryId, now, actionId, defineStatementText,
 					(FileSystem.PayloadCompression)metadata.CompressionFlag,
 					(FileSystem.EncryptionMode)metadata.EncryptionFlag,
-					encryptionKey,
-					exposeData: exposeData);
+					encryptionKey);
 
 				journalWriter.AppendRecord(record, entryId);
 				PersistMetadataPeriodically();
@@ -359,12 +386,12 @@ namespace Puppeteer.EventSourcing.DB
 			OnRecordWritten?.Invoke(entryId, record);
 		}
 
-		protected internal override async Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal override async Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
-			await Task.Run(() => WriteDefineEntry(actionId, defineStatementText, entryId, now, exposeData));
+			await Task.Run(() => WriteDefineEntry(actionId, defineStatementText, entryId, now));
 		}
 
-		protected internal override void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments)
 		{
 			// Same on-disk shape as WriteActionEntry — the difference is purely semantic
 			// (Phase 4+ assumes the actor's catalog lives in the journal as Define entries
@@ -375,11 +402,11 @@ namespace Puppeteer.EventSourcing.DB
 			byte[] record;
 			lock (writeLock)
 			{
+				ClaimWriter();
 				record = FileSystem.BinaryEventCodec.EncodeActionEvent(entryId, now, actionId, arguments,
 					(FileSystem.PayloadCompression)metadata.CompressionFlag,
 					(FileSystem.EncryptionMode)metadata.EncryptionFlag,
-					encryptionKey,
-					exposeData: exposeData);
+					encryptionKey);
 
 				journalWriter.AppendRecord(record, entryId);
 				PersistMetadataPeriodically();
@@ -389,17 +416,17 @@ namespace Puppeteer.EventSourcing.DB
 			OnRecordWritten?.Invoke(entryId, record);
 		}
 
-		protected internal override async Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override async Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments)
 		{
-			await Task.Run(() => WriteInvocationEntry(actionId, entryId, now, arguments, exposeData));
+			await Task.Run(() => WriteInvocationEntry(actionId, entryId, now, arguments));
 		}
 
-		// Phase 4 atomic write — see DiaryStorage.cs for the contract. Honest limit
-		// for FileSystem (signed Q-fs-atomicity = α): both AppendRecord calls run
-		// under the same writeLock, but a crash between the two flushes can leave
-		// the Define orphan (same atomicity level as the legacy WriteNewActionEntry,
-		// which also did two writes: _ACTION lateral + journal row).
-		protected internal override void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		// Phase 4 atomic write — see DiaryStorage.cs for the contract. Both records go
+		// out as one write and one flush (JournalWriter.AppendRecordPair), so a failed
+		// write cannot keep the Define and lose the Invocation. Honest limit (signed
+		// Q-fs-atomicity = α): a crash can still tear the second record, and recovery
+		// then keeps the Define alone.
+		protected internal override void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
 			if (defineStatementText == null) throw new ArgumentNullException(nameof(defineStatementText));
 			if (arguments == null) throw new ArgumentNullException(nameof(arguments));
@@ -408,20 +435,18 @@ namespace Puppeteer.EventSourcing.DB
 			byte[] invocationRecord;
 			lock (writeLock)
 			{
+				ClaimWriter();
 				defineRecord = FileSystem.BinaryEventCodec.EncodeDefineEvent(defineEntryId, now, actionId, defineStatementText,
 					(FileSystem.PayloadCompression)metadata.CompressionFlag,
 					(FileSystem.EncryptionMode)metadata.EncryptionFlag,
-					encryptionKey,
-					exposeData: null);
+					encryptionKey);
 
 				invocationRecord = FileSystem.BinaryEventCodec.EncodeActionEvent(invocationEntryId, now, actionId, arguments,
 					(FileSystem.PayloadCompression)metadata.CompressionFlag,
 					(FileSystem.EncryptionMode)metadata.EncryptionFlag,
-					encryptionKey,
-					exposeData: exposeData);
+					encryptionKey);
 
-				journalWriter.AppendRecord(defineRecord, defineEntryId);
-				journalWriter.AppendRecord(invocationRecord, invocationEntryId);
+				journalWriter.AppendRecordPair(defineRecord, defineEntryId, invocationRecord, invocationEntryId);
 				PersistMetadataPeriodically();
 			}
 
@@ -430,9 +455,9 @@ namespace Puppeteer.EventSourcing.DB
 			OnRecordWritten?.Invoke(invocationEntryId, invocationRecord);
 		}
 
-		protected internal override async Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override async Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
-			await Task.Run(() => WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments, exposeData));
+			await Task.Run(() => WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments));
 		}
 
 		protected internal override long GetLastProcessedEntryId(int followerId)
@@ -510,7 +535,7 @@ namespace Puppeteer.EventSourcing.DB
 				if (!isGreater) return false;
 
 				int newSkips = elisionStorage.GetNewSkipCount(eventIds);
-				elisionStorage.MarkEventsAsElided(eventIds, (int)reactionId, timestamp);
+				elisionStorage.MarkEventsAsElidedCore(eventIds, (int)reactionId, timestamp);
 
 				// Save detected checkpoint for each seek level (confirmed is set later via SaveReactionConfirmedCheckpoint)
 				for (int seekLevel = 0; seekLevel < newCheckpoint.SeekCount; seekLevel++)
@@ -548,6 +573,7 @@ namespace Puppeteer.EventSourcing.DB
 					writer.WriteLine($"-- Date range: {startDate:yyyy-MM-dd} to {endDate:yyyy-MM-dd}");
 					writer.WriteLine($"-- Generated: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
 
+					elisionStorage.ConsolidatePending();
 					var skipSet = skipStore.Load();
 					writer.WriteLine($"-- Skipped entry count: {skipSet.Count}");
 
@@ -581,6 +607,7 @@ namespace Puppeteer.EventSourcing.DB
 
 		protected internal override void Trim(DateTime trimmedDown)
 		{
+			elisionStorage.ConsolidatePending();
 			var skipSet = skipStore.Load();
 			skipStore.PurgeFullySkippedFiles(sparseIndex, skipSet, journalDir);
 
@@ -606,6 +633,7 @@ namespace Puppeteer.EventSourcing.DB
 			// Phase 0: snapshot WITHOUT outer lock. skipSet and preserveEntryId are frozen
 			// for this Distill; new elisions that arrive during phases 1/2 are not
 			// processed here (the next Distill picks them up).
+			elisionStorage.ConsolidatePending();
 			var skipSet = skipStore.Load();
 			if (skipSet.Count == 0) return;
 
@@ -625,6 +653,7 @@ namespace Puppeteer.EventSourcing.DB
 			// The outer writeLock is NOT held here: WriteScriptEntry, WriteRawRecord,
 			// MarkEventsAsElidedWithCheckpoint can run freely on the active file
 			// during phase 1.
+			ClaimWriter();
 			List<long> removed = journalWriter.Distill(shouldKeep);
 			if (removed.Count == 0) return;
 
@@ -720,7 +749,7 @@ namespace Puppeteer.EventSourcing.DB
 				{
 					if (BinaryEventCodec.TryDecodeDefine(body, bodyLength,
 						out _, out var occurredAt,
-						out var actionId, out var defineText, out var expose,
+						out var actionId, out var defineText,
 						compression, encryption, encryptionKey))
 					{
 						result.Add(new MaterializationRecord(
@@ -730,15 +759,14 @@ namespace Puppeteer.EventSourcing.DB
 							script: null,
 							actionId: actionId,
 							arguments: null,
-							defineStatementText: defineText,
-							exposeData: expose));
+							defineStatementText: defineText));
 					}
 					return;
 				}
 
 				if (BinaryEventCodec.TryDecode(body, bodyLength,
 					out EventRecordType eventType, out _, out var fh,
-					out var scriptOrArgs, out var actId, out var exposeData,
+					out var scriptOrArgs, out var actId,
 					compression, encryption, encryptionKey))
 				{
 					if (eventType == EventRecordType.Script)
@@ -750,8 +778,7 @@ namespace Puppeteer.EventSourcing.DB
 							script: scriptOrArgs,
 							actionId: 0,
 							arguments: null,
-							defineStatementText: null,
-							exposeData: exposeData));
+							defineStatementText: null));
 					}
 					else if (eventType == EventRecordType.Action)
 					{
@@ -762,8 +789,7 @@ namespace Puppeteer.EventSourcing.DB
 							script: null,
 							actionId: actId,
 							arguments: scriptOrArgs,
-							defineStatementText: null,
-							exposeData: exposeData));
+							defineStatementText: null));
 					}
 				}
 			});
@@ -854,10 +880,109 @@ namespace Puppeteer.EventSourcing.DB
 			}
 		}
 
+		// One copy of the active segment failed a write; the other one holds the records and
+		// a new copy was made from it. The journal survived a hardware error, which the
+		// operator still has to hear about: the disk under it is failing.
+		private void ReportJournalCopyLost(string copyPath, Exception failure)
+		{
+			PuppeteerDiagnostics.JournalCopiesLost.Add(1, PuppeteerDiagnostics.ActorTag(Name));
+			PuppeteerDiagnostics.ReportToOperator(Logger, "JOURNAL COPY LOST",
+				$"Actor '{Name}': a write to '{copyPath}' failed ({failure.Message}). The other copy of the active journal segment holds " +
+				"every record and a new copy was made from it, so the actor keeps serving; the disk under the journal is reporting errors.",
+				failure);
+		}
+
+		internal static void ReportJournalDamaged(IPuppeteerLogger logger, string actorName, JournalDamagedException damaged)
+		{
+			ArgumentNullException.ThrowIfNull(logger);
+			ArgumentNullException.ThrowIfNull(actorName);
+			ArgumentNullException.ThrowIfNull(damaged);
+
+			PuppeteerDiagnostics.JournalsDamaged.Add(1, PuppeteerDiagnostics.ActorTag(actorName));
+			PuppeteerDiagnostics.ReportToOperator(logger, "JOURNAL DAMAGED", damaged.Message, damaged);
+		}
+
+		// Every append (and Distill, which rewrites journal files) passes here first. The
+		// first one claims the folder for this process; see ActorFolderLock for why the
+		// claim waits for the first write instead of the open. A refused claim is a failed
+		// journal write: the actor stops serving and nothing of it reaches the folder.
+		private void ClaimWriter()
+		{
+			lock (writeLock)
+			{
+				ThrowIfReleased();
+				if (writerClaim == null)
+					writerClaim = ActorFolderLock.Claim(basePath, Name, this);
+			}
+		}
+
+		// While a Stage member runs on this storage, no other storage of the process may
+		// write its folder (see ActorFolderLock.ReserveForStage).
+		internal void ReserveForStage()
+		{
+			ActorFolderLock.ReserveForStage(basePath, this);
+		}
+
+		internal void ReleaseStageReservation()
+		{
+			ActorFolderLock.ReleaseStageReservation(basePath, this);
+		}
+
+		private void ThrowIfReleased()
+		{
+			if (abandoned)
+				throw new LanguageException($"Actor '{Name}' stopped serving after a journal write failed: its journal was let go of and accepts no further records from this instance.");
+			if (released)
+				throw new LanguageException($"Actor '{Name}' has already exited: its journal was released at GracefulExit and accepts no further records.");
+		}
+
+		// Deterministic release of the journal: persist the metadata and the index, then
+		// seal the active file and close the writer's handle. Idempotent, so an owner that
+		// is torn down more than once (or by more than one path) neither fails nor writes
+		// again into a folder the host may already have removed. The auxiliary stores
+		// (skips, followers, reactions, elision, materialization, outbox) open and close
+		// a stream per operation and hold nothing to release here.
 		public void Dispose()
 		{
-			FlushAll();
-			journalWriter?.Dispose();
+			lock (writeLock)
+			{
+				if (released) return;
+				released = true;
+
+				try
+				{
+					FlushAll();
+					journalWriter?.Dispose();
+				}
+				finally
+				{
+					writerClaim?.Dispose();
+				}
+			}
+		}
+
+		// The release of a journal whose write failed: the writer's handle is closed and
+		// nothing is persisted on the way out (no sealed header, no metadata, no index).
+		// Those lag the files exactly as after a crash, and the next open reconciles them
+		// from the files. Persisting them here could also overwrite what a rebuilt actor,
+		// already open on the same folder, has written since.
+		protected internal override void Abandon()
+		{
+			lock (writeLock)
+			{
+				if (released) return;
+				released = true;
+				abandoned = true;
+
+				try
+				{
+					journalWriter?.Abandon();
+				}
+				finally
+				{
+					writerClaim?.Dispose();
+				}
+			}
 		}
 	}
 }

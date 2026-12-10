@@ -20,16 +20,27 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 	// and skips.bin. The transactional commit is the rename .tmp -> .batch.
 	internal sealed class EventElisionStorageFileSystem : EventElisionStorage
 	{
-		// Format of the consolidated elision.bin file.
+		// Format of the consolidated elision.bin file: 4 magic + 2 version + 4 count, then per
+		// record 4 reactionId + 8 entryId + 1 kind. An ELIDED record ends there. A LAST record
+		// (Many().ExceptLast(): the latest entry of a key, kept in the journal) adds the
+		// SHA-256 of its key, so a later last of the same key can retire it.
 		private static readonly byte[] MAGIC = new byte[] { (byte)'P', (byte)'P', (byte)'E', (byte)'L' };
-		private const ushort FORMAT_VERSION = 1;
+		private const ushort FORMAT_VERSION = 2;
 		private const int HEADER_SIZE = 10;
-		private const int RECORD_SIZE = 12;
+		private const int RECORD_SIZE = 13;
+		private const byte RECORD_ELIDED = 0;
+		private const byte RECORD_LAST = 1;
+		private const int KEY_HASH_SIZE = 32;
 
 		// Format of the .batch files in pending/.
 		private static readonly byte[] BATCH_MAGIC = new byte[] { (byte)'P', (byte)'B', (byte)'A', (byte)'T' };
 		private const ushort BATCH_FORMAT_VERSION = 1;
 		private const int BATCH_HEADER_SIZE = 22; // 4 magic + 2 version + 4 reactionId + 8 ticks + 4 entryCount
+
+		// A batch that also carries lasts (Many().ExceptLast()): the version 1 layout, then
+		// 4 lastCount and, per last, 8 entryId + the SHA-256 of its key. Plain marks keep
+		// writing version 1.
+		private const ushort BATCH_FORMAT_VERSION_WITH_LASTS = 2;
 
 		private readonly string filePath;
 		private readonly IAtomicFileOperation atomicOp;
@@ -40,6 +51,9 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		// Unified in-memory view (consolidated + already-merged batches).
 		// Refreshed lazily from disk when other processes published changes.
 		private readonly Dictionary<int, HashSet<long>> eventsByReaction = new();
+		// Many().ExceptLast(): the greatest last seen per (reactionId, key hash in hex), kept in
+		// elision.bin next to the elided records. Every other last of a key is in eventsByReaction.
+		private readonly Dictionary<int, Dictionary<string, long>> lastsByReaction = new();
 		private DateTime consolidatedMtimeUtc;
 		private readonly HashSet<string> mergedBatchNames = new();
 
@@ -68,37 +82,68 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 
 		private void LoadConsolidated()
 		{
-			atomicOp.RecoverFromIncompleteOperation(filePath);
-
 			eventsByReaction.Clear();
 			mergedBatchNames.Clear();
+			lastsByReaction.Clear();
 
-			if (!File.Exists(filePath))
-			{
-				consolidatedMtimeUtc = DateTime.MinValue;
-				return;
-			}
+			// The stamp is taken before the read: a file replaced during the read then looks
+			// stale to the next refresh, never fresh with the older content.
+			consolidatedMtimeUtc = File.Exists(filePath) ? File.GetLastWriteTimeUtc(filePath) : DateTime.MinValue;
+			ReadConsolidated(eventsByReaction, lastsByReaction);
+		}
+
+		// Reads elision.bin into the elided entries and the lasts per reaction. A file of an
+		// earlier format is refused: its records do not carry the kind byte, and no
+		// migration is attempted.
+		private void ReadConsolidated(Dictionary<int, HashSet<long>> elided, Dictionary<int, Dictionary<string, long>> lasts)
+		{
+			atomicOp.RecoverFromIncompleteOperation(filePath);
+			if (!File.Exists(filePath)) return;
 
 			byte[] data = File.ReadAllBytes(filePath);
-			consolidatedMtimeUtc = File.GetLastWriteTimeUtc(filePath);
-
 			if (data.Length < HEADER_SIZE) return;
-
 			if (data[0] != MAGIC[0] || data[1] != MAGIC[1] || data[2] != MAGIC[2] || data[3] != MAGIC[3])
 				return;
 
+			ushort version = BitConverter.ToUInt16(data, 4);
+			if (version != FORMAT_VERSION)
+				throw new LanguageException(
+					$"The elision file '{filePath}' has format version {version}, and this build reads version {FORMAT_VERSION}. "
+					+ "Elision files of an earlier format are not migrated.");
+
 			int count = BitConverter.ToInt32(data, 6);
 			int offset = HEADER_SIZE;
-
 			for (int i = 0; i < count && offset + RECORD_SIZE <= data.Length; i++)
 			{
 				int reactionId = BitConverter.ToInt32(data, offset); offset += 4;
 				long entryId = BitConverter.ToInt64(data, offset); offset += 8;
+				byte kind = data[offset]; offset += 1;
 
-				if (!eventsByReaction.ContainsKey(reactionId))
-					eventsByReaction[reactionId] = new HashSet<long>();
-				eventsByReaction[reactionId].Add(entryId);
+				if (kind == RECORD_LAST)
+				{
+					if (offset + KEY_HASH_SIZE > data.Length) break;
+					string key = Convert.ToHexString(data, offset, KEY_HASH_SIZE); offset += KEY_HASH_SIZE;
+					LastsOf(lasts, reactionId)[key] = entryId;
+					continue;
+				}
+
+				if (!elided.TryGetValue(reactionId, out HashSet<long> ids))
+				{
+					ids = new HashSet<long>();
+					elided[reactionId] = ids;
+				}
+				ids.Add(entryId);
 			}
+		}
+
+		private static Dictionary<string, long> LastsOf(Dictionary<int, Dictionary<string, long>> lasts, int reactionId)
+		{
+			if (!lasts.TryGetValue(reactionId, out Dictionary<string, long> byKey))
+			{
+				byKey = new Dictionary<string, long>(StringComparer.Ordinal);
+				lasts[reactionId] = byKey;
+			}
+			return byKey;
 		}
 
 		// Merges ALL pending batches from disk into the in-memory state.
@@ -110,12 +155,14 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 				string name = Path.GetFileName(batchPath);
 				if (mergedBatchNames.Contains(name)) continue;
 
-				if (TryDecodeBatch(batchPath, out int rid, out _, out long[] ids))
+				if (TryDecodeBatch(batchPath, out int rid, out _, out long[] ids, out List<KeyValuePair<string, long>> lasts))
 				{
 					if (!eventsByReaction.ContainsKey(rid))
 						eventsByReaction[rid] = new HashSet<long>();
 					foreach (var id in ids)
 						eventsByReaction[rid].Add(id);
+					foreach (var last in lasts)
+						ApplyLast(lastsByReaction, eventsByReaction, rid, last.Key, last.Value);
 					mergedBatchNames.Add(name);
 				}
 			}
@@ -154,13 +201,14 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			finally { elisionLock.ExitUpgradeableReadLock(); }
 		}
 
-		private static byte[] EncodeBatch(int reactionId, DateTime timestamp, long[] entryIds)
+		private static byte[] EncodeBatch(int reactionId, DateTime timestamp, long[] entryIds, byte[] key = null, long last = 0)
 		{
-			byte[] data = new byte[BATCH_HEADER_SIZE + entryIds.Length * 8];
+			int lastsSize = key == null ? 0 : 4 + 8 + KEY_HASH_SIZE;
+			byte[] data = new byte[BATCH_HEADER_SIZE + entryIds.Length * 8 + lastsSize];
 			int offset = 0;
 
 			Buffer.BlockCopy(BATCH_MAGIC, 0, data, offset, 4); offset += 4;
-			BitConverter.TryWriteBytes(data.AsSpan(offset, 2), BATCH_FORMAT_VERSION); offset += 2;
+			BitConverter.TryWriteBytes(data.AsSpan(offset, 2), key == null ? BATCH_FORMAT_VERSION : BATCH_FORMAT_VERSION_WITH_LASTS); offset += 2;
 			BitConverter.TryWriteBytes(data.AsSpan(offset, 4), reactionId); offset += 4;
 			BitConverter.TryWriteBytes(data.AsSpan(offset, 8), timestamp.Ticks); offset += 8;
 			BitConverter.TryWriteBytes(data.AsSpan(offset, 4), entryIds.Length); offset += 4;
@@ -171,14 +219,22 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 				offset += 8;
 			}
 
+			if (key != null)
+			{
+				BitConverter.TryWriteBytes(data.AsSpan(offset, 4), 1); offset += 4;
+				BitConverter.TryWriteBytes(data.AsSpan(offset, 8), last); offset += 8;
+				Buffer.BlockCopy(key, 0, data, offset, KEY_HASH_SIZE);
+			}
+
 			return data;
 		}
 
-		private static bool TryDecodeBatch(string batchPath, out int reactionId, out DateTime timestamp, out long[] entryIds)
+		private static bool TryDecodeBatch(string batchPath, out int reactionId, out DateTime timestamp, out long[] entryIds, out List<KeyValuePair<string, long>> lasts)
 		{
 			reactionId = 0;
 			timestamp = DateTime.MinValue;
 			entryIds = Array.Empty<long>();
+			lasts = NoLasts;
 
 			byte[] data;
 			try { data = File.ReadAllBytes(batchPath); }
@@ -191,7 +247,7 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 
 			int offset = 4;
 			ushort version = BitConverter.ToUInt16(data, offset); offset += 2;
-			if (version != BATCH_FORMAT_VERSION) return false;
+			if (version != BATCH_FORMAT_VERSION && version != BATCH_FORMAT_VERSION_WITH_LASTS) return false;
 
 			reactionId = BitConverter.ToInt32(data, offset); offset += 4;
 			long ticks = BitConverter.ToInt64(data, offset); offset += 8;
@@ -206,18 +262,66 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 				entryIds[i] = BitConverter.ToInt64(data, offset);
 				offset += 8;
 			}
+			if (version == BATCH_FORMAT_VERSION) return true;
+
+			if (offset + 4 > data.Length) return false;
+			int lastCount = BitConverter.ToInt32(data, offset); offset += 4;
+			if (lastCount < 0) return false;
+			var decoded = new List<KeyValuePair<string, long>>(lastCount);
+			for (int i = 0; i < lastCount; i++)
+			{
+				if (offset + 8 + KEY_HASH_SIZE > data.Length) return false;
+				long last = BitConverter.ToInt64(data, offset); offset += 8;
+				decoded.Add(new KeyValuePair<string, long>(Convert.ToHexString(data, offset, KEY_HASH_SIZE), last));
+				offset += KEY_HASH_SIZE;
+			}
+			lasts = decoded;
 			return true;
 		}
 
-		// Persists the eventsByReaction state to the canonical elision.bin via AtomicReplace.
-		// Called only from Consolidate / RemoveElidedIds under elisionLock(write).
+		private static readonly List<KeyValuePair<string, long>> NoLasts = new List<KeyValuePair<string, long>>(0);
+
+		// Records `last` as a last of (reactionId, key): the greatest one stays the key's
+		// last and the other is elided. Returns the entry this elided, or 0.
+		private static long ApplyLast(Dictionary<int, Dictionary<string, long>> lasts, Dictionary<int, HashSet<long>> elided, int reactionId, string key, long last)
+		{
+			Dictionary<string, long> byKey = LastsOf(lasts, reactionId);
+			if (!byKey.TryGetValue(key, out long current))
+			{
+				byKey[key] = last;
+				return 0;
+			}
+			if (current == last) return 0;
+
+			long retired = Math.Min(current, last);
+			byKey[key] = Math.Max(current, last);
+			if (!elided.TryGetValue(reactionId, out HashSet<long> ids))
+			{
+				ids = new HashSet<long>();
+				elided[reactionId] = ids;
+			}
+			ids.Add(retired);
+			return retired;
+		}
+
+		// Persists the eventsByReaction and lastsByReaction state to the canonical elision.bin
+		// via AtomicReplace. Called only from Consolidate / RemoveElidedIds under elisionLock(write).
 		private void SaveConsolidated()
 		{
 			int totalRecords = 0;
+			int size = HEADER_SIZE;
 			foreach (var set in eventsByReaction.Values)
+			{
 				totalRecords += set.Count;
+				size += set.Count * RECORD_SIZE;
+			}
+			foreach (var byKey in lastsByReaction.Values)
+			{
+				totalRecords += byKey.Count;
+				size += byKey.Count * (RECORD_SIZE + KEY_HASH_SIZE);
+			}
 
-			byte[] data = new byte[HEADER_SIZE + totalRecords * RECORD_SIZE];
+			byte[] data = new byte[size];
 			int offset = 0;
 
 			Buffer.BlockCopy(MAGIC, 0, data, offset, 4); offset += 4;
@@ -231,6 +335,18 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 				{
 					BitConverter.TryWriteBytes(data.AsSpan(offset, 4), reactionId); offset += 4;
 					BitConverter.TryWriteBytes(data.AsSpan(offset, 8), entryId); offset += 8;
+					data[offset++] = RECORD_ELIDED;
+				}
+			}
+			foreach (var kvp in lastsByReaction)
+			{
+				int reactionId = kvp.Key;
+				foreach (var last in kvp.Value)
+				{
+					BitConverter.TryWriteBytes(data.AsSpan(offset, 4), reactionId); offset += 4;
+					BitConverter.TryWriteBytes(data.AsSpan(offset, 8), last.Value); offset += 8;
+					data[offset++] = RECORD_LAST;
+					Convert.FromHexString(last.Key).CopyTo(data, offset); offset += KEY_HASH_SIZE;
 				}
 			}
 
@@ -247,6 +363,16 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		// — *we* don't need to be the one who consolidates.
 		internal void ForceConsolidate()
 		{
+			TryConsolidate(blockUntilDone: true);
+		}
+
+		// Drains pending/ before a reader that sees skips.bin alone. Consolidation is
+		// amortized across marks, so pending batches are the normal state, not only a
+		// leftover of a crash. With nothing pending it costs a directory listing, not
+		// the witness acquisition and its flush.
+		internal void ConsolidatePending()
+		{
+			if (pendingDir.CountBatches() == 0) return;
 			TryConsolidate(blockUntilDone: true);
 		}
 
@@ -267,18 +393,21 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 				}
 
 				// We are alone. Snapshot of batches to process.
+				Interlocked.Exchange(ref batchesSinceConsolidation, 0);
 				List<string> batches = pendingDir.ListBatches();
 				if (batches.Count == 0) return;
 
 				// We re-read consolidated.bin from disk — we don't trust in-memory
 				// because other processes may have published changes between our
 				// last refresh and this moment.
-				var canonical = LoadConsolidatedFromDisk();
+				var canonical = new Dictionary<int, HashSet<long>>();
+				var canonicalLasts = new Dictionary<int, Dictionary<string, long>>();
+				ReadConsolidated(canonical, canonicalLasts);
 				var skipSet = new SortedSet<long>(skipStore.Load());
 
 				foreach (var batchPath in batches)
 				{
-					if (!TryDecodeBatch(batchPath, out int rid, out _, out long[] ids))
+					if (!TryDecodeBatch(batchPath, out int rid, out _, out long[] ids, out List<KeyValuePair<string, long>> lasts))
 						continue;
 
 					if (!canonical.ContainsKey(rid))
@@ -287,6 +416,11 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 					{
 						canonical[rid].Add(id);
 						skipSet.Add(id);
+					}
+					foreach (var last in lasts)
+					{
+						long retired = ApplyLast(canonicalLasts, canonical, rid, last.Key, last.Value);
+						if (retired > 0) skipSet.Add(retired);
 					}
 				}
 
@@ -299,6 +433,9 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 				//   - after elision.bin before the delete: both consolidated,
 				//     batches survive -> the next consolidation reapplies them
 				//     (idempotent, same final state).
+				//
+				// The lasts live in elision.bin with the elided records, so one replace
+				// publishes both, and re-applying a last is idempotent.
 				skipStore.Save(skipSet);
 
 				elisionLock.EnterWriteLock();
@@ -307,6 +444,9 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 					eventsByReaction.Clear();
 					foreach (var kvp in canonical)
 						eventsByReaction[kvp.Key] = new HashSet<long>(kvp.Value);
+					lastsByReaction.Clear();
+					foreach (var kvp in canonicalLasts)
+						lastsByReaction[kvp.Key] = new Dictionary<string, long>(kvp.Value, StringComparer.Ordinal);
 					SaveConsolidated();
 					mergedBatchNames.Clear();
 				}
@@ -314,32 +454,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 
 				pendingDir.DeleteBatches(batches);
 			}
-		}
-
-		private Dictionary<int, HashSet<long>> LoadConsolidatedFromDisk()
-		{
-			var result = new Dictionary<int, HashSet<long>>();
-
-			atomicOp.RecoverFromIncompleteOperation(filePath);
-			if (!File.Exists(filePath)) return result;
-
-			byte[] data = File.ReadAllBytes(filePath);
-			if (data.Length < HEADER_SIZE) return result;
-			if (data[0] != MAGIC[0] || data[1] != MAGIC[1] || data[2] != MAGIC[2] || data[3] != MAGIC[3])
-				return result;
-
-			int count = BitConverter.ToInt32(data, 6);
-			int offset = HEADER_SIZE;
-			for (int i = 0; i < count && offset + RECORD_SIZE <= data.Length; i++)
-			{
-				int reactionId = BitConverter.ToInt32(data, offset); offset += 4;
-				long entryId = BitConverter.ToInt64(data, offset); offset += 8;
-
-				if (!result.ContainsKey(reactionId))
-					result[reactionId] = new HashSet<long>();
-				result[reactionId].Add(entryId);
-			}
-			return result;
 		}
 
 		// Passive wait for an external consolidator. Used only from ForceConsolidate.
@@ -397,17 +511,54 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			return Task.FromResult(IsEventElided(dairyId));
 		}
 
-		protected internal override void MarkEventsAsElided(long[] dairyIds, int reactionId, DateTime timestamp)
+		protected internal override void MarkEventsAsElidedCore(long[] dairyIds, int reactionId, DateTime timestamp)
+		{
+			Mark(dairyIds, reactionId, timestamp, durable: true);
+		}
+
+		// The batch is not flushed to disk: replay emits the marker again if a crash
+		// loses it, so the flush would only buy one replay of the entries it names.
+		protected internal override void MarkRecomputableEventsAsElidedCore(long[] dairyIds, int reactionId, DateTime timestamp)
+		{
+			Mark(dairyIds, reactionId, timestamp, durable: false);
+		}
+
+		// One batch carries the superseded members and the last, so the rename that commits
+		// it commits both. The previous last of the key is retired wherever the batch is
+		// applied (in memory below, on refresh, at consolidation), never written by itself.
+		protected internal override void MarkSupersededByLastCore(int reactionId, string key, long last, long[] superseded, DateTime timestamp)
+		{
+			ValidateSupersededByLast(reactionId, key, last, superseded);
+			Mark(superseded, reactionId, timestamp, durable: true, lastKey: KeyHash(key), last: last);
+		}
+
+		protected internal override long ReadLast(int reactionId, string key)
+		{
+			ArgumentNullException.ThrowIfNull(key);
+			if (reactionId <= 0) throw new LanguageException($"ReactionId {reactionId} must be greater than zero.");
+
+			string keyHash = Convert.ToHexString(KeyHash(key));
+			RefreshIfStale();
+			elisionLock.EnterReadLock();
+			try
+			{
+				return lastsByReaction.TryGetValue(reactionId, out Dictionary<string, long> lasts)
+					&& lasts.TryGetValue(keyHash, out long last) ? last : 0;
+			}
+			finally { elisionLock.ExitReadLock(); }
+		}
+
+		private void Mark(long[] dairyIds, int reactionId, DateTime timestamp, bool durable, byte[] lastKey = null, long last = 0)
 		{
 			if (dairyIds == null) throw new ArgumentNullException(nameof(dairyIds));
 			if (reactionId <= 0) throw new LanguageException($"ReactionId {reactionId} must be greater than zero.");
-			if (dairyIds.Length == 0) return;
+			if (dairyIds.Length == 0 && lastKey == null) return;
 
 			// Phase 1 (transactional commit): write a durable batch to pending/.
 			// The rename .tmp -> .batch is the commit point — before it nothing is visible,
 			// after it the batch survives any crash.
-			byte[] payload = EncodeBatch(reactionId, timestamp, dairyIds);
-			pendingDir.WriteBatch(payload);
+			byte[] payload = EncodeBatch(reactionId, timestamp, dairyIds, lastKey, last);
+			pendingDir.WriteBatch(payload, flushToDisk: durable);
 
 			// Phase 2 (in-memory): this process sees the new markers immediately.
 			// Other processes will see them when they consolidate or refresh their view.
@@ -418,6 +569,8 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 					eventsByReaction[reactionId] = new HashSet<long>();
 				foreach (long id in dairyIds)
 					eventsByReaction[reactionId].Add(id);
+				if (lastKey != null)
+					ApplyLast(lastsByReaction, eventsByReaction, reactionId, Convert.ToHexString(lastKey), last);
 			}
 			finally { elisionLock.ExitWriteLock(); }
 
@@ -425,12 +578,29 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			// process already holds the witness, we do not wait — our .batch is
 			// durable on disk and another round will pick it up. This avoids coupling
 			// the Mark latency to consolidation.
-			TryConsolidate(blockUntilDone: false);
+			//
+			// Consolidation rewrites elision.bin and skips.bin whole, so running it on
+			// every mark makes each mark cost O(markers so far) plus two atomic file
+			// replacements, and a stream of marks quadratic. It is amortized instead:
+			// it runs once CONSOLIDATION_THRESHOLD batches have accumulated. Nothing
+			// depends on it running sooner: the batch is already the commit point,
+			// this process reads its own markers from memory, other processes merge
+			// pending batches on refresh, and every reader of skips.bin alone
+			// (rehydration, Distill, Trim) drains pending/ first through
+			// ForceConsolidate.
+			if (Interlocked.Increment(ref batchesSinceConsolidation) >= CONSOLIDATION_THRESHOLD)
+			{
+				TryConsolidate(blockUntilDone: false);
+			}
 		}
 
-		protected internal override Task MarkEventsAsElidedAsync(long[] dairyIds, int reactionId, DateTime timestamp)
+		// Batches written by this instance since its last consolidation.
+		internal const int CONSOLIDATION_THRESHOLD = 64;
+		private int batchesSinceConsolidation;
+
+		protected internal override Task MarkEventsAsElidedCoreAsync(long[] dairyIds, int reactionId, DateTime timestamp)
 		{
-			MarkEventsAsElided(dairyIds, reactionId, timestamp);
+			MarkEventsAsElidedCore(dairyIds, reactionId, timestamp);
 			return Task.CompletedTask;
 		}
 
@@ -500,8 +670,8 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		}
 
 		// Materialize v2 / Phase 3 — wire verb (d) DameElidedRange.
-		// HONEST GAP: the current binary format of the consolidated file (RECORD_SIZE = 12 =
-		// reactionId + entryId) does NOT preserve a per-marker timestamp. We return
+		// HONEST GAP: the current binary format of the consolidated file (reactionId + entryId
+		// + kind) does NOT preserve a per-marker timestamp. We return
 		// DateTime.MinValue as a sentinel. The marking order reduces to EntryId.
 		// SQL backends preserve Timestamp via the EventElision.Timestamp column and
 		// return the real value.

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
@@ -71,22 +71,22 @@ namespace Puppeteer.EventSourcing.DB
 		// payloads must not hand out a plainer copy through this door than the one it
 		// keeps. For the typed-column backends the properties are the defaults and the
 		// result is byte-identical to what they produced before.
-		protected byte[] EncodeScriptRecord(long entryId, string script, DateTime now, string exposeData)
+		protected byte[] EncodeScriptRecord(long entryId, string script, DateTime now)
 		{
 			return FileSystem.BinaryEventCodec.EncodeScriptEvent(entryId, now, script,
-				WireCompression, WireEncryption, WireEncryptionKey, exposeData);
+				WireCompression, WireEncryption, WireEncryptionKey);
 		}
 
-		protected byte[] EncodeInvocationRecord(int actionId, long entryId, DateTime now, string arguments, string exposeData)
+		protected byte[] EncodeInvocationRecord(int actionId, long entryId, DateTime now, string arguments)
 		{
 			return FileSystem.BinaryEventCodec.EncodeActionEvent(entryId, now, actionId, arguments,
-				WireCompression, WireEncryption, WireEncryptionKey, exposeData);
+				WireCompression, WireEncryption, WireEncryptionKey);
 		}
 
-		protected byte[] EncodeDefineRecord(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData)
+		protected byte[] EncodeDefineRecord(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			return FileSystem.BinaryEventCodec.EncodeDefineEvent(entryId, now, actionId, defineStatementText,
-				WireCompression, WireEncryption, WireEncryptionKey, exposeData);
+				WireCompression, WireEncryption, WireEncryptionKey);
 		}
 
 
@@ -108,6 +108,30 @@ namespace Puppeteer.EventSourcing.DB
 		internal MaterializationCheckpointStorage MaterializationCheckpointStorage => materializationCheckpointStorage;
 
 
+		// The tables around the journal are named after the actor, exactly as the journal
+		// table is. A database may host many actors (one journal table each), and every one
+		// of these tables is keyed either by DiaryId - that actor's OWN EntryId, which
+		// restarts at 1 in each journal - or, for the reaction registry, by the reaction's
+		// textual form alone. None of them carries an actor column, so while they were
+		// database-global two actors in one database did not get their own rows: they
+		// addressed each other's. The registry handed both actors one ReactionId and
+		// therefore one ReactionCheckpoint, and the monotonic detected-cursor guard in
+		// RecordOutboxWithCheckpoint / MarkEventsAsElidedWithCheckpoint then read a cursor
+		// left by the OTHER actor, found the incoming one was not greater, and returned
+		// false - the second actor's Reaction never performed its Action and never
+		// advanced, with no exception and no diagnostic.
+		//
+		// Naming them per actor is what the file-system backend already gets for free by
+		// rooting its whole store at {path}/{actor}, and what the Playbill store adopted
+		// for the same reason.
+		protected readonly string ReactionTable;
+		protected readonly string ReactionCheckpointTable;
+		protected readonly string ReactionFrontierTable;
+		protected readonly string FollowerTable;
+		// Owned by EventElisionStorage; the Distill path reads it from here because it
+		// joins the elision markers against this actor's journal in one statement.
+		protected readonly string EventElisionTable;
+
 		protected DiaryStorage(IActorEventJournalClient eventJournalClient, string connectionString)
 		{
 			ArgumentNullException.ThrowIfNull(connectionString);
@@ -116,6 +140,12 @@ namespace Puppeteer.EventSourcing.DB
 			if (String.IsNullOrWhiteSpace(eventJournalClient.ActorName)) throw new LanguageException("Actor name can not be empty.");
 
 			this.Name = eventJournalClient.ActorName;
+
+			ReactionTable = StorageActorName.TableFor(Name, "Reaction");
+			ReactionCheckpointTable = StorageActorName.TableFor(Name, "ReactionCheckpoint");
+			ReactionFrontierTable = StorageActorName.TableFor(Name, "ReactionFrontier");
+			FollowerTable = StorageActorName.TableFor(Name, "Follower");
+			EventElisionTable = StorageActorName.TableFor(Name, "EventElision");
 
 			this.ConnectionString = connectionString;
 
@@ -148,13 +178,29 @@ namespace Puppeteer.EventSourcing.DB
 		// rehydration, plus a catch-up per Reaction). Each backend must dispatch every
 		// row to the client it was handed, so overlapping readers never observe each
 		// other's destination.
-		protected internal abstract long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId, bool includeExposeData = false);
-		protected internal abstract Task<long> RehydrateFromEventAsync(long afterEntryId, bool includeExposeData = false);
+		//
+		// RETURN CONTRACT: the last entry id the journal ever ISSUED at or below what
+		// this read covered — GAPS INCLUDED — not the last entry reproduced. A record
+		// that is elided, undecodable or undispatchable is still a seat the journal
+		// handed out, and a backend that filters it must still account for it.
+		//
+		// It matters because this number is what re-seeds the actor's in-memory entry id
+		// counter, the sole authority on the id of the next record. The counter is
+		// memory-resident by design — the write path never asks the store for an id, which
+		// is what lets the buffered append path batch — so this one read is where the
+		// counter is handed the truth, and a cursor that stops short of a seat lets the
+		// next record be born with an id the journal already holds: it lands, every later
+		// replay filters it out, nothing throws, and the file keeps two records under one
+		// id. The gaps coincide with the reproduced entries for every elision inside the
+		// range and diverge exactly when the elision lands on the tail, which is the
+		// steady state of an actor whose last act was a tell cycle.
+		protected internal abstract long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId);
+		protected internal abstract Task<long> RehydrateFromEventAsync(long afterEntryId);
 
 		// Read on behalf of the actor that owns this store — the default destination.
-		protected internal long RehydrateFromEvent(long afterEntryId, bool includeExposeData = false)
+		protected internal long RehydrateFromEvent(long afterEntryId)
 		{
-			return RehydrateFromEvent(EventJournalClient, afterEntryId, includeExposeData);
+			return RehydrateFromEvent(EventJournalClient, afterEntryId);
 		}
 
 		// The payload encoding this journal's records are written in, and the key that
@@ -191,8 +237,8 @@ namespace Puppeteer.EventSourcing.DB
 		// WriteScriptEntry / WriteDefineEntry / WriteInvocationEntry /
 		// WriteDefineWithFirstInvocation.
 
-		protected internal abstract void WriteScriptEntry(long entryId, string script, DateTime now, string exposeData = null);
-		protected internal abstract Task WriteScriptEntryAsync(long entryId, string script, DateTime now, string exposeData = null);
+		protected internal abstract void WriteScriptEntry(long entryId, string script, DateTime now);
+		protected internal abstract Task WriteScriptEntryAsync(long entryId, string script, DateTime now);
 
 		// ============================================================
 		// Phase 2 of the Action refactor (project_puppeteer_action_refactor_plan.md):
@@ -230,22 +276,22 @@ namespace Puppeteer.EventSourcing.DB
 		// keep the legacy invocation lookup path simple, while `script` carries the
 		// full sentence for replay re-parsing.
 		// ============================================================
-		protected internal virtual void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal virtual void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			throw new NotImplementedException($"{this.GetType().Name} has not adopted WriteDefineEntry yet (Phase 3 of the Action refactor). Either adopt it in this backend or keep the caller on the legacy WriteNewActionEntry path until cutover.");
 		}
 
-		protected internal virtual Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal virtual Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			throw new NotImplementedException($"{this.GetType().Name} has not adopted WriteDefineEntryAsync yet (Phase 3 of the Action refactor). Either adopt it in this backend or keep the caller on the legacy WriteNewActionEntryAsync path until cutover.");
 		}
 
-		protected internal virtual void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal virtual void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments)
 		{
 			throw new NotImplementedException($"{this.GetType().Name} has not adopted WriteInvocationEntry yet (Phase 3 of the Action refactor). Either adopt it in this backend or keep the caller on the legacy WriteActionEntry path until cutover.");
 		}
 
-		protected internal virtual Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal virtual Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments)
 		{
 			throw new NotImplementedException($"{this.GetType().Name} has not adopted WriteInvocationEntryAsync yet (Phase 3 of the Action refactor). Either adopt it in this backend or keep the caller on the legacy WriteActionEntryAsync path until cutover.");
 		}
@@ -263,34 +309,44 @@ namespace Puppeteer.EventSourcing.DB
 		// Invocation does not (or vice versa).
 		//
 		// Per backend:
-		//   - SQL Server: a single SqlCommand with two INSERT statements
-		//     separated by `;` — atomic by single-execution.
+		//   - SQL Server: the INSERTs travel in one multi-statement SqlCommand
+		//     wrapped in an explicit SqlTransaction. A batch alone is not a unit
+		//     of work under autocommit (a failing second INSERT would leave the
+		//     first one committed), so the transaction commits only after every
+		//     statement succeeded and is rolled back on any failure.
 		//   - MySQL: BEGIN; INSERT define; INSERT invocation; COMMIT;
 		//   - InMemory: two events.Add calls under the same storage lock —
 		//     trivially atomic.
-		//   - FileSystem: two journalWriter.AppendRecord calls under the
-		//     same writeLock acquire. Honest limit (signed Q-fs-atomicity =
-		//     α): a crash between the first and second flush leaves a Define
-		//     orphan, same atomicity level as the legacy WriteNewActionEntry
-		//     (which also did two writes — _ACTION lateral + journal). If
-		//     production surfaces a real problem here, a pair-marker on the
-		//     Define record header can mitigate it; out-of-scope for Phase 4.
+		//   - FileSystem: both records framed into one write and one flush
+		//     (JournalWriter.AppendRecordPair); a failed write is cut back to
+		//     where it started. Honest limit (signed Q-fs-atomicity = α): a
+		//     crash can tear the second record, and recovery keeps the Define
+		//     orphan. If production surfaces a real problem here, a pair-marker
+		//     on the Define record header can mitigate it.
 		//
 		// Subsequent invocations (cache hit on the actor) keep using
 		// WriteInvocationEntry directly. The standalone WriteDefineEntry
 		// stays for replication paths where a follower applies a Define
 		// record received separately from its first Invocation.
 		// ============================================================
-		protected internal virtual void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		protected internal virtual void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
 			throw new NotImplementedException($"{this.GetType().Name} has not adopted WriteDefineWithFirstInvocation yet (Phase 4 of the Action refactor). Either adopt it in this backend or keep the caller on the legacy WriteNewActionEntry path until cutover.");
 		}
 
-		protected internal virtual Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		protected internal virtual Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
 			throw new NotImplementedException($"{this.GetType().Name} has not adopted WriteDefineWithFirstInvocationAsync yet (Phase 4 of the Action refactor). Either adopt it in this backend or keep the caller on the legacy WriteNewActionEntryAsync path until cutover.");
 		}
 
+
+		// Lets go of the journal after a failed write, the way a crash would: nothing more
+		// reaches the store from this instance, and what is already there is what a
+		// rebuild reads. A backend that holds nothing between writes (each write its own
+		// transaction or its own list operation) has nothing to let go of.
+		protected internal virtual void Abandon()
+		{
+		}
 
 		protected internal abstract long GetLastProcessedEntryId(int followerId);
 		protected internal abstract void SaveLastProcessedEntryId(int followerId, long entryId);
@@ -509,13 +565,13 @@ namespace Puppeteer.EventSourcing.DB
 				switch (record.Kind)
 				{
 					case MaterializationRecordKind.Script:
-						wire = EncodeScriptRecord(record.EntryId, record.Script, record.OccurredAt, record.ExposeData);
+						wire = EncodeScriptRecord(record.EntryId, record.Script, record.OccurredAt);
 						break;
 					case MaterializationRecordKind.Invocation:
-						wire = EncodeInvocationRecord(record.ActionId, record.EntryId, record.OccurredAt, record.Arguments, record.ExposeData);
+						wire = EncodeInvocationRecord(record.ActionId, record.EntryId, record.OccurredAt, record.Arguments);
 						break;
 					case MaterializationRecordKind.Define:
-						wire = EncodeDefineRecord(record.ActionId, record.DefineStatementText, record.EntryId, record.OccurredAt, record.ExposeData);
+						wire = EncodeDefineRecord(record.ActionId, record.DefineStatementText, record.EntryId, record.OccurredAt);
 						break;
 					default:
 						throw new LanguageException($"Journal record kind {record.Kind} has no wire encoding.");

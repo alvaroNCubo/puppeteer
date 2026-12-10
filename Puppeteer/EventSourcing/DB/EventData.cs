@@ -8,7 +8,6 @@ namespace Puppeteer.EventSourcing.DB
 		private readonly EventDataPool pool;
 		internal long EntryId { get; set; }
 		internal DateTime OccurredAt { get; set; }
-		internal string ExposeData { get; set; }
 
 
 		protected EventData(EventDataPool pool)
@@ -122,7 +121,6 @@ namespace Puppeteer.EventSourcing.DB
 		{
 			eventData.EntryId = 0;
 			eventData.OccurredAt = default;
-			eventData.ExposeData = null;
 
 			switch (eventData)
 			{

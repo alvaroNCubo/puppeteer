@@ -33,7 +33,6 @@ namespace Puppeteer.EventSourcing.DB
 		public int ActionId { get; }
 		public string Arguments { get; }
 		public string DefineStatementText { get; }
-		public string ExposeData { get; }
 
 		internal MaterializationRecord(
 			long entryId,
@@ -42,8 +41,7 @@ namespace Puppeteer.EventSourcing.DB
 			string script,
 			int actionId,
 			string arguments,
-			string defineStatementText,
-			string exposeData)
+			string defineStatementText)
 		{
 			if (entryId <= 0) throw new LanguageException($"EntryId {entryId} must be greater than zero.");
 			this.EntryId = entryId;
@@ -53,7 +51,6 @@ namespace Puppeteer.EventSourcing.DB
 			this.ActionId = actionId;
 			this.Arguments = arguments;
 			this.DefineStatementText = defineStatementText;
-			this.ExposeData = exposeData;
 		}
 	}
 
@@ -165,6 +162,12 @@ namespace Puppeteer.EventSourcing.DB
 		protected readonly string ConnectionString;
 		protected readonly IActorEventJournalClient EventJournalClient;
 
+		// Named after the actor, exactly as the journal table is: a database may host many
+		// actors and this registry is keyed by Destination alone, with no actor column, so
+		// while it was database-global two actors registering the same destination shared
+		// one watermark. See DiaryStorage for the invariant this protects.
+		protected readonly string MaterializationCheckpointTable;
+
 		protected MaterializationCheckpointStorage(IActorEventJournalClient eventJournalClient, string connectionString)
 		{
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(connectionString);
@@ -172,6 +175,8 @@ namespace Puppeteer.EventSourcing.DB
 
 			this.EventJournalClient = eventJournalClient;
 			this.ConnectionString = connectionString;
+
+			this.MaterializationCheckpointTable = StorageActorName.TableFor(eventJournalClient.ActorName, "MaterializationCheckpoint");
 		}
 
 		// Idempotent: if the destination already exists, no-op (preserves the existing

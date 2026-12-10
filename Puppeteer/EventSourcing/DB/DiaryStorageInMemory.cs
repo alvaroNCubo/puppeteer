@@ -88,7 +88,7 @@ namespace Puppeteer.EventSourcing.DB
 
 		protected internal override long LastJournaledEntryId() => nextEntryId - 1;
 
-		internal void AddScriptEvent(string script, DateTime? occurredAt = null, string exposeData = null)
+		internal void AddScriptEvent(string script, DateTime? occurredAt = null)
 		{
 			ArgumentNullException.ThrowIfNull(script);
 
@@ -96,11 +96,10 @@ namespace Puppeteer.EventSourcing.DB
 			scriptData.EntryId = nextEntryId++;
 			scriptData.Script = script;
 			scriptData.OccurredAt = occurredAt ?? DateTime.Now;
-			scriptData.ExposeData = exposeData;
 
 			events.Add(scriptData);
 		}
-		internal void AddActionEvent(int actionId, string arguments, DateTime? occurredAt = null, string exposeData = null)
+		internal void AddActionEvent(int actionId, string arguments, DateTime? occurredAt = null)
 		{
 			ArgumentNullException.ThrowIfNull(arguments);
 
@@ -109,7 +108,6 @@ namespace Puppeteer.EventSourcing.DB
 			actionData.ActionId = actionId;
 			actionData.Arguments = arguments;
 			actionData.OccurredAt = occurredAt ?? DateTime.Now;
-			actionData.ExposeData = exposeData;
 
 			events.Add(actionData);
 		}
@@ -198,15 +196,6 @@ namespace Puppeteer.EventSourcing.DB
 			return events[events.Count - 1];
 		}
 
-		internal string GetLastExposeData()
-		{
-			if (events.Count == 0)
-			{
-				throw new LanguageException("There are no events in the storage.");
-			}
-			return events[events.Count - 1].ExposeData;
-		}
-
 		internal int GetEventCount()
 		{
 			return events.Count;
@@ -221,20 +210,27 @@ namespace Puppeteer.EventSourcing.DB
 		// WriteNewActionEntry overrides. Use WriteInvocationEntry / WriteDefineEntry /
 		// WriteDefineWithFirstInvocation.
 
-		protected internal override void WriteScriptEntry(long entryId, string script, DateTime now, string exposeData = null)
+		// Test seam: invoked before each journal record is added, with the entry id the
+		// store is about to give it. A test throws from it to stand for a write that
+		// fails; between the two records of WriteDefineWithFirstInvocation it leaves the
+		// Define in the store without its Invocation. Production never sets it.
+		internal Action<long> TestHookBeforeRecordAdded;
+
+		protected internal override void WriteScriptEntry(long entryId, string script, DateTime now)
 		{
-			AddScriptEvent(script, now, exposeData);
+			TestHookBeforeRecordAdded?.Invoke(nextEntryId);
+			AddScriptEvent(script, now);
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeScriptRecord(entryId, script, now, exposeData);
+				byte[] record = EncodeScriptRecord(entryId, script, now);
 				OnRecordWritten.Invoke(entryId, record);
 			}
 		}
 
-		protected internal override Task WriteScriptEntryAsync(long entryId, string script, DateTime now, string exposeData = null)
+		protected internal override Task WriteScriptEntryAsync(long entryId, string script, DateTime now)
 		{
-			WriteScriptEntry(entryId, script, now, exposeData);
+			WriteScriptEntry(entryId, script, now);
 			return Task.CompletedTask;
 		}
 
@@ -245,7 +241,7 @@ namespace Puppeteer.EventSourcing.DB
 		// model signed: Define entries carry no arguments — first invocation lives
 		// in a separate Invocation entry written immediately after, so MarkAsSkip
 		// on a first invocation cannot collaterally erase the Define.
-		protected internal override void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal override void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			ArgumentNullException.ThrowIfNull(defineStatementText);
 
@@ -254,37 +250,37 @@ namespace Puppeteer.EventSourcing.DB
 			defineData.ActionId = actionId;
 			defineData.DefineStatementText = defineStatementText;
 			defineData.OccurredAt = now;
-			defineData.ExposeData = exposeData;
 
 			events.Add(defineData);
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeDefineRecord(actionId, defineStatementText, entryId, now, exposeData);
+				byte[] record = EncodeDefineRecord(actionId, defineStatementText, entryId, now);
 				OnRecordWritten.Invoke(entryId, record);
 			}
 		}
 
-		protected internal override Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal override Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
-			WriteDefineEntry(actionId, defineStatementText, entryId, now, exposeData);
+			WriteDefineEntry(actionId, defineStatementText, entryId, now);
 			return Task.CompletedTask;
 		}
 
-		protected internal override void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments)
 		{
-			AddActionEvent(actionId, arguments, now, exposeData);
+			TestHookBeforeRecordAdded?.Invoke(nextEntryId);
+			AddActionEvent(actionId, arguments, now);
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeInvocationRecord(actionId, entryId, now, arguments, exposeData);
+				byte[] record = EncodeInvocationRecord(actionId, entryId, now, arguments);
 				OnRecordWritten.Invoke(entryId, record);
 			}
 		}
 
-		protected internal override Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments)
 		{
-			WriteInvocationEntry(actionId, entryId, now, arguments, exposeData);
+			WriteInvocationEntry(actionId, entryId, now, arguments);
 			return Task.CompletedTask;
 		}
 
@@ -293,39 +289,39 @@ namespace Puppeteer.EventSourcing.DB
 		// no intermediate observers (the events list is mutated under the
 		// SharedStorageData instance lock implicit in AppendAction usage; tests
 		// rely on single-threaded semantics within a test method).
-		protected internal override void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
 			ArgumentNullException.ThrowIfNull(defineStatementText);
 			ArgumentNullException.ThrowIfNull(arguments);
 
+			TestHookBeforeRecordAdded?.Invoke(nextEntryId);
 			var defineData = EventDataPool.RentDefine();
 			defineData.EntryId = nextEntryId++;
 			defineData.ActionId = actionId;
 			defineData.DefineStatementText = defineStatementText;
 			defineData.OccurredAt = now;
-			defineData.ExposeData = null; // expose data lives on the Invocation (it's the result of running the action body, not of declaring it).
 			events.Add(defineData);
 
+			TestHookBeforeRecordAdded?.Invoke(nextEntryId);
 			var actionData = EventDataPool.RentAction();
 			actionData.EntryId = nextEntryId++;
 			actionData.ActionId = actionId;
 			actionData.Arguments = arguments;
 			actionData.OccurredAt = now;
-			actionData.ExposeData = exposeData;
 			events.Add(actionData);
 
 			if (OnRecordWritten != null)
 			{
-				byte[] defineRecord = EncodeDefineRecord(actionId, defineStatementText, defineEntryId, now, null);
-				byte[] invocationRecord = EncodeInvocationRecord(actionId, invocationEntryId, now, arguments, exposeData);
+				byte[] defineRecord = EncodeDefineRecord(actionId, defineStatementText, defineEntryId, now);
+				byte[] invocationRecord = EncodeInvocationRecord(actionId, invocationEntryId, now, arguments);
 				OnRecordWritten.Invoke(defineEntryId, defineRecord);
 				OnRecordWritten.Invoke(invocationEntryId, invocationRecord);
 			}
 		}
 
-		protected internal override Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
-			WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments, exposeData);
+			WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments);
 			return Task.CompletedTask;
 		}
 
@@ -425,8 +421,7 @@ namespace Puppeteer.EventSourcing.DB
 					script: scriptEvt.Script,
 					actionId: 0,
 					arguments: null,
-					defineStatementText: null,
-					exposeData: evt.ExposeData);
+					defineStatementText: null);
 			}
 			if (evt is ActionEventData actionEvt)
 			{
@@ -437,8 +432,7 @@ namespace Puppeteer.EventSourcing.DB
 					script: null,
 					actionId: actionEvt.ActionId,
 					arguments: actionEvt.Arguments,
-					defineStatementText: null,
-					exposeData: evt.ExposeData);
+					defineStatementText: null);
 			}
 			if (evt is DefineEventData defineEvt)
 			{
@@ -449,8 +443,7 @@ namespace Puppeteer.EventSourcing.DB
 					script: null,
 					actionId: defineEvt.ActionId,
 					arguments: null,
-					defineStatementText: defineEvt.DefineStatementText,
-					exposeData: evt.ExposeData);
+					defineStatementText: defineEvt.DefineStatementText);
 			}
 			throw new LanguageException($"Unknown EventData type: {evt.GetType().Name}");
 		}
@@ -521,7 +514,7 @@ namespace Puppeteer.EventSourcing.DB
 			throw new NotImplementedException("Primary key change not supported in InMemory storage.");
 		}
 
-		protected internal override long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId, bool includeExposeData = false)
+		protected internal override long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId)
 		{
 			ArgumentNullException.ThrowIfNull(client);
 
@@ -602,7 +595,6 @@ namespace Puppeteer.EventSourcing.DB
 
 					tempEvent.EntryId = evt.EntryId;
 					tempEvent.OccurredAt = evt.OccurredAt;
-					tempEvent.ExposeData = evt.ExposeData;
 
 					client.ReplayEvent(tempEvent);
 					lastEntryId = evt.EntryId;
@@ -633,9 +625,9 @@ namespace Puppeteer.EventSourcing.DB
 			return lastEntryId;
 		}
 
-		protected internal override Task<long> RehydrateFromEventAsync(long afterEntryId, bool includeExposeData = false)
+		protected internal override Task<long> RehydrateFromEventAsync(long afterEntryId)
 		{
-			return Task.FromResult(RehydrateFromEvent(afterEntryId, includeExposeData));
+			return Task.FromResult(RehydrateFromEvent(afterEntryId));
 		}
 
 		// Registering a Reaction is a read-modify-write over state shared by every
@@ -740,7 +732,7 @@ namespace Puppeteer.EventSourcing.DB
 					return false;
 				}
 
-				eventElisionStorage.MarkEventsAsElided(eventIds, (int)reactionId, timestamp);
+				eventElisionStorage.MarkEventsAsElidedCore(eventIds, (int)reactionId, timestamp);
 
 				// Phase 5A: save ONLY Detected (Confirmed is saved after PerformCommand succeeds).
 				for (int seekLevel = 0; seekLevel < newCheckpoint.SeekCount; seekLevel++)

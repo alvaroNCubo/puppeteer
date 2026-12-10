@@ -15,6 +15,9 @@ namespace Puppeteer.EventSourcing.DB
 
 		private readonly DiaryStorage diaryStorage;
 		internal DiaryStorage Storage => diaryStorage;
+		private readonly IActorEventJournalClient journalClient;
+		private bool disposed;
+		private bool abandoned;
 		// Pre-2026-05-19: the script of a PerformCmd that failed at runtime was
 		// journaled with a "//EXECUTION ERROR WAS DETECTED ON THIS COMMAND" prefix
 		// so that later rehydration could identify it. Removed: the script
@@ -31,6 +34,7 @@ namespace Puppeteer.EventSourcing.DB
 		private Timer diskSpaceMonitor;
 		private readonly string localBufferPath;
 		private bool IsBuffered => localBuffer != null;
+		internal bool HasLocalBuffer => IsBuffered;
 
 		// Record-written fan-out. Subscribers live in a FLAT immutable array published
 		// with CAS (registration is lock-free and invocation is a plain loop — no
@@ -53,11 +57,14 @@ namespace Puppeteer.EventSourcing.DB
 		// paper05-lab5: harness-facing observers — make the buffered-vs-direct
 		// distinction visible so the lab can characterize partition/catch-up.
 		internal bool IsBufferedExternal => IsBuffered;
-		internal long LastReplicatedEntryId => IsBuffered ? replicationAgent.LastReplicatedEntryId : -1L;
-		internal int PendingReplicationCount => IsBuffered ? replicationAgent.PendingCount : 0;
-		internal long LocalBufferLastWrittenEntryId => IsBuffered ? localBuffer.LastWrittenEntryId : -1L;
-		internal long ReplicationFailureCount => IsBuffered ? replicationAgent.ReplicationFailureCount : 0L;
-		internal string LastReplicationError => IsBuffered ? replicationAgent.LastReplicationError : null;
+		internal long LastReplicatedEntryId => replicationAgent is ReplicationAgent agent ? agent.LastReplicatedEntryId : -1L;
+		internal int PendingReplicationCount => replicationAgent is ReplicationAgent agent ? agent.PendingCount : 0;
+		internal long LocalBufferLastWrittenEntryId => localBuffer is DiaryStorageFileSystem buffer ? buffer.LastWrittenEntryId : -1L;
+		internal long ReplicationFailureCount => replicationAgent is ReplicationAgent agent ? agent.ReplicationFailureCount : 0L;
+		internal string LastReplicationError => replicationAgent is ReplicationAgent agent ? agent.LastReplicationError : null;
+
+		// Test/introspection: the local buffer's own storage while it is in use.
+		internal DiaryStorageFileSystem LocalBuffer => localBuffer;
 
 		internal Diary(DatabaseType dbType, string connectionString, IActorEventJournalClient eventJournalClient)
 		{
@@ -65,9 +72,11 @@ namespace Puppeteer.EventSourcing.DB
 			ArgumentNullException.ThrowIfNull(eventJournalClient);
 
 			this.dbType = dbType;
+			this.journalClient = eventJournalClient;
 
-			(string backendConnectionString, string parsedLocalBufferPath) =
-				StorageConnectionString.Extract(connectionString);
+			StorageOptions storageOptions = StorageConnectionString.Extract(connectionString);
+			string backendConnectionString = storageOptions.SanitizedConnectionString;
+			string parsedLocalBufferPath = storageOptions.LocalBufferPath;
 
 			// IN_MEMORY silently ignores the key (buffering to memory makes no sense:
 			// the canonical storage is already the fastest possible medium). The other dbTypes
@@ -79,15 +88,7 @@ namespace Puppeteer.EventSourcing.DB
 
 			this.localBufferPath = parsedLocalBufferPath;
 
-			if (dbType == DatabaseType.MySQL)
-			{
-				diaryStorage = new DiaryStorageMySQL(eventJournalClient, backendConnectionString);
-			}
-			else if (dbType == DatabaseType.SQLServer)
-			{
-				diaryStorage = new DiaryStorageSQLServer(eventJournalClient, backendConnectionString);
-			}
-			else if (dbType == DatabaseType.IN_MEMORY)
+			if (dbType == DatabaseType.IN_MEMORY)
 			{
 				diaryStorage = new DiaryStorageInMemory(eventJournalClient);
 			}
@@ -101,7 +102,12 @@ namespace Puppeteer.EventSourcing.DB
 			}
 			else
 			{
-				throw new Exception($"Unknown database type '{dbType}'.");
+				// Driver-backed backends are supplied by an adapter through the
+				// provider registry. The core names the DatabaseType but does not
+				// contain the code that serves it.
+				diaryStorage = StorageProviderRegistry
+					.Require(dbType)
+					.CreateDiaryStorage(eventJournalClient, backendConnectionString);
 			}
 
 			if (!string.IsNullOrWhiteSpace(parsedLocalBufferPath))
@@ -122,9 +128,68 @@ namespace Puppeteer.EventSourcing.DB
 			}
 
 			if (!string.IsNullOrWhiteSpace(localBufferPath))
+			{
 				StoragePathValidator.EnsureLocalBufferPathIsUsable(localBufferPath);
+				RefuseLocalBufferWithoutWorkerThreads(ActorHandler.HasNoWorkerThreads, localBufferPath, dbType);
+			}
 		}
 
+		// The FIRST of two statements of the same invariant, and the one that speaks the
+		// author's language: it fires where the author DECLARED the local buffer, before any
+		// of it is built. The second lives at the act itself (ReplicationAgent.Start), because
+		// a guard that exists only upstream is one edit away from being gone -- and what would
+		// be left is a BCL exception about threads, raised from inside a journal constructor,
+		// with nothing connecting it to the `localBufferPath=` the author wrote.
+		//
+		// The capability is asked, not assumed to follow from the runtime's name: if a wasm
+		// build with worker threads ever exists, THIS is the guard to revisit, and the one at
+		// the act will keep the failure honest in the meantime.
+		internal static void RefuseLocalBufferWithoutWorkerThreads(bool hasNoWorkerThreads, string localBufferPath, DatabaseType dbType)
+		{
+			if (!hasNoWorkerThreads) return;
+
+			// The local buffer has a SECOND job, unrelated to hiding write latency: for a
+			// backend with no local row table of its own it also provides the OutboxStorage,
+			// which is where the outbox's exactly-once lives (see InitializeBuffering). The
+			// FileSystem and in-memory backends wire their own, so for them dropping the
+			// buffer costs only the latency hiding -- which on one thread was never a saving
+			// to begin with. For the others it would cost the guarantee, and telling THEM to
+			// just remove the setting would be advice that breaks something else.
+			string alsoLoses = dbType == DatabaseType.FileSystem || dbType == DatabaseType.IN_MEMORY
+				? ""
+				: $" Note that the {dbType} backend also borrows this buffer as its outbox storage, so removing it " +
+				  "leaves the outbox without a durable home: use the FileSystem backend on this runtime, which " +
+				  "wires its own.";
+
+			throw new LanguageException(
+				$"The journal cannot buffer writes locally on this runtime: 'localBufferPath={localBufferPath}' asks " +
+				"for a persistent write cache, whose whole purpose is to return the committing thread early and let a " +
+				"BACKGROUND agent carry the appends to the canonical store. This runtime has no worker threads, so " +
+				"there is nobody to carry them. Remove 'localBufferPath=' from the connection string and the journal " +
+				"writes straight to the canonical store." + alsoLoses);
+		}
+
+		// THE DOOR, and what it would take to open it on a runtime with no worker threads.
+		//
+		// Everything here is fine without a second thread except ONE step: agent.Start(),
+		// which is what carries the buffered appends to the canonical store. Writing to the
+		// buffer, wiring the fan-out, borrowing the buffer's outbox storage -- none of that
+		// needs a thread. So the door is shut at the narrowest place it can be, and whoever
+		// wants to open it should know what it would cost rather than delete a guard:
+		//
+		//   * The carrying would have to become something the HOST asks for -- a bounded,
+		//     synchronous pump the host calls when it chooses (the shape OutboxRelay.Dispatch
+		//     already has), never a loop of its own. DrainAndWait cannot be that: it blocks.
+		//   * And it would have to be OPT-IN, not automatic. Made automatic, a host that
+		//     never pumps replicates nothing and is never told -- the silent failure this
+		//     whole line of work exists to remove.
+		//
+		// Weigh that against what is actually gained. The buffer hides the latency of a
+		// canonical store that is somewhere else; on one thread there is nobody to hide it
+		// FROM, because the same thread pays for the write either way -- sooner instead of
+		// later. What is genuinely lost by writing straight through is resilience to a
+		// canonical store that is slow or absent, and that is the question to answer before
+		// building a second flow to maintain.
 		private void InitializeBuffering(IActorEventJournalClient eventJournalClient)
 		{
 			string localConnectionString = $"path={localBufferPath}";
@@ -170,23 +235,171 @@ namespace Puppeteer.EventSourcing.DB
 			agent.Start();
 		}
 
+		private const long LOCAL_BUFFER_FREE_SPACE_FLOOR = 10 * 1024 * 1024;
+
+		// Whether the gate is closed, and since when (Stopwatch timestamp). Touched only by
+		// the disk-space timer, whose ticks do not overlap at its period.
+		private bool writesPaused;
+		private long writesPausedSince;
+
 		private void CheckDiskSpace(object state)
 		{
 			try
 			{
-				string root = Path.GetPathRoot(localBufferPath);
-				if (string.IsNullOrEmpty(root)) return;
+				DriveInfo drive = VolumeHolding(localBufferPath);
+				if (drive == null) return;
 
-				var drive = new DriveInfo(root);
-				if (drive.AvailableFreeSpace < 10 * 1024 * 1024)
+				string root = drive.Name;
+				long free = drive.AvailableFreeSpace;
+				if (free < LOCAL_BUFFER_FREE_SPACE_FLOOR)
+				{
 					diskFullGate.Reset();
+					if (!writesPaused)
+					{
+						writesPaused = true;
+						writesPausedSince = Stopwatch.GetTimestamp();
+						ReportWritesPaused(root, free);
+					}
+				}
 				else
+				{
 					diskFullGate.Set();
+					if (writesPaused)
+					{
+						writesPaused = false;
+						ReportWritesResumed(root, Stopwatch.GetElapsedTime(writesPausedSince));
+					}
+				}
 			}
 			catch
 			{
 				// If we can't verify free space, don't block.
 			}
+		}
+
+		// The volume the buffer lives on is the mount whose root is the longest prefix of the
+		// buffer's path. The path's own root is not it on Unix, where every path roots at "/"
+		// and a buffer on a dedicated mount would be measured against the root filesystem.
+		private static DriveInfo VolumeHolding(string path)
+		{
+			ArgumentNullException.ThrowIfNull(path);
+
+			string full = Path.GetFullPath(path);
+			StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+			DriveInfo holding = null;
+			int holdingLength = -1;
+			foreach (DriveInfo drive in DriveInfo.GetDrives())
+			{
+				string root = drive.RootDirectory.FullName;
+				if (!full.StartsWith(root, comparison)) continue;
+				bool atBoundary = full.Length == root.Length
+					|| root.EndsWith(Path.DirectorySeparatorChar)
+					|| full[root.Length] == Path.DirectorySeparatorChar;
+				if (!atBoundary || root.Length <= holdingLength) continue;
+
+				holding = drive;
+				holdingLength = root.Length;
+			}
+			return holding;
+		}
+
+		// The pause is silent to the callers -- a command waits, holding the actor's write
+		// lock -- so it is announced to the operator: on the log, on the console (which an
+		// injected logger may not reach), and on the "Puppeteer" meter for an APM.
+		private void ReportWritesPaused(string root, long free)
+		{
+			string actorName = journalClient.ActorName;
+			PuppeteerDiagnostics.JournalWritePauses.Add(1, PuppeteerDiagnostics.ActorTag(actorName));
+			PuppeteerDiagnostics.JournalWritesPaused.Add(1, PuppeteerDiagnostics.ActorTag(actorName));
+			ReportToOperator("JOURNAL WRITES PAUSED",
+				$"Actor '{actorName}': the local buffer volume '{root}' has {free / (1024 * 1024)} MB free, below the " +
+				$"{LOCAL_BUFFER_FREE_SPACE_FLOOR / (1024 * 1024)} MB floor. Journal writes wait until space is freed; a command " +
+				"waiting holds the actor's write lock, so the actor serves nothing meanwhile.",
+				new IOException($"The local buffer volume '{root}' is below its free-space floor."));
+		}
+
+		private void ReportWritesResumed(string root, TimeSpan paused)
+		{
+			string actorName = journalClient.ActorName;
+			PuppeteerDiagnostics.JournalWritesPaused.Add(-1, PuppeteerDiagnostics.ActorTag(actorName));
+			ReportToOperator("JOURNAL WRITES RESUMED",
+				$"Actor '{actorName}': the local buffer volume '{root}' is above its free-space floor again; journal writes " +
+				$"resumed after a pause of {paused.TotalSeconds:F0} s.",
+				null);
+		}
+
+		private void ReportToOperator(string headline, string message, Exception cause)
+		{
+			PuppeteerDiagnostics.ReportToOperator(journalClient.Logger, headline, message, cause);
+		}
+
+		// A local buffer that fails a write is retired, not trusted again. What it holds that
+		// the canonical store does not have yet is already in the replication agent's queue
+		// (each record was handed over as it was written), so emptying it does not read the
+		// disk that failed. When the canonical store takes all of it, the buffer is let go of
+		// and the journal writes straight to the canonical store from then on: the actor
+		// keeps serving, as it does while the canonical store is down and the buffer intact.
+		// The write that failed is then made on the canonical store by the caller, in its
+		// place in the entry-id order.
+		//
+		// When the buffer cannot be emptied (the canonical store is down or refuses), nothing
+		// can be written in order after the records only the buffer holds. The buffer's
+		// failure propagates and the actor stops serving (ActorHandler.StopServing); those
+		// records stay on the local disk, and the next start replays them from there.
+		internal TimeSpan BufferBypassDrainTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+		private void BypassFailedBuffer(Exception bufferFailure)
+		{
+			ArgumentNullException.ThrowIfNull(bufferFailure);
+
+			string actorName = journalClient.ActorName;
+			long bufferedHead = localBuffer.LastWrittenEntryId;
+			string notEmptied = null;
+			try
+			{
+				replicationAgent.DrainAndWait(BufferBypassDrainTimeout);
+				if (replicationAgent.LastReplicatedEntryId < bufferedHead)
+					notEmptied = $"the canonical store holds up to EntryId={replicationAgent.LastReplicatedEntryId}, the buffer up to EntryId={bufferedHead}";
+			}
+			catch (TimeoutException)
+			{
+				notEmptied = $"the canonical store did not take the buffered records within {BufferBypassDrainTimeout.TotalSeconds:F0} s " +
+					$"(last replication error: {replicationAgent.LastReplicationError ?? "none"})";
+			}
+
+			if (notEmptied != null)
+			{
+				ReportToOperator("JOURNAL BUFFER FAILED",
+					$"Actor '{actorName}': the local buffer at '{localBufferPath}' failed a write ({bufferFailure.Message}) and could " +
+					$"not be emptied into the canonical store: {notEmptied}. The records only the buffer holds stay there for the next start.",
+					bufferFailure);
+				System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(bufferFailure).Throw();
+			}
+
+			ReplicationAgent retiredAgent = replicationAgent;
+			DiaryStorageFileSystem retiredBuffer = localBuffer;
+			localBuffer = null;
+			replicationAgent = null;
+			retiredAgent.Stop();
+			retiredAgent.Dispose();
+			retiredBuffer.Abandon();
+			diskSpaceMonitor?.Dispose();
+			diskSpaceMonitor = null;
+			if (writesPaused)
+			{
+				writesPaused = false;
+				PuppeteerDiagnostics.JournalWritesPaused.Add(-1, PuppeteerDiagnostics.ActorTag(actorName));
+			}
+			diskFullGate?.Set();
+			SyncStorageRecordSink();
+
+			PuppeteerDiagnostics.JournalBufferBypasses.Add(1, PuppeteerDiagnostics.ActorTag(actorName));
+			ReportToOperator("JOURNAL BUFFER RETIRED",
+				$"Actor '{actorName}': the local buffer at '{localBufferPath}' failed a write ({bufferFailure.Message}). Its records " +
+				$"(up to EntryId={bufferedHead}) are in the canonical store; the buffer is retired and the journal now writes " +
+				"straight to the canonical store, without the cache's tolerance to a canonical store that is down. Check that disk " +
+				"before starting the actor with 'localBufferPath=' again.",
+				bufferFailure);
 		}
 
 		private void WaitIfDiskFull()
@@ -320,30 +533,30 @@ namespace Puppeteer.EventSourcing.DB
 		// WriteRawRecord (the byte[] is the encoded Define record, decoded
 		// during the follower's own RehydrateFromEvent / ApplyReplicatedEvent).
 
-		internal long RehydrateFromEvent(long afterEntryId = 0, bool includeExposeData = false)
+		internal long RehydrateFromEvent(long afterEntryId = 0)
 		{
 			if (diaryStorage == null) throw new Exception("The Actor cannot persist or recover its last state because no database connection was configured.");
 
 			if (IsBuffered)
 			{
 				replicationAgent.DrainAndWait();
-				return diaryStorage.RehydrateFromEvent(afterEntryId, includeExposeData);
+				return diaryStorage.RehydrateFromEvent(afterEntryId);
 			}
 
-			return diaryStorage.RehydrateFromEvent(afterEntryId, includeExposeData);
+			return diaryStorage.RehydrateFromEvent(afterEntryId);
 		}
 
-		internal async Task<long> RehydrateFromEventAsync(long afterEntryId = 0, bool includeExposeData = false)
+		internal async Task<long> RehydrateFromEventAsync(long afterEntryId = 0)
 		{
 			if (diaryStorage == null) throw new Exception("The Actor cannot persist or recover its last state because no database connection was configured.");
 
 			if (IsBuffered)
 			{
 				replicationAgent.DrainAndWait();
-				return await diaryStorage.RehydrateFromEventAsync(afterEntryId, includeExposeData);
+				return await diaryStorage.RehydrateFromEventAsync(afterEntryId);
 			}
 
-			return await diaryStorage.RehydrateFromEventAsync(afterEntryId, includeExposeData);
+			return await diaryStorage.RehydrateFromEventAsync(afterEntryId);
 		}
 
 		internal MemoryStream Archive(DateTime startDate, DateTime endDate)
@@ -380,18 +593,17 @@ namespace Puppeteer.EventSourcing.DB
 
 			IEnumerable<string> actorsToLoad = new List<string>();
 
-			if (dbType == DatabaseType.SQLServer.ToString())
-			{
-
-				actorsToLoad = DiaryStorageSQLServer.GetActorsToLoad(connectionString, minimumContributionPercent);
-			}
-			else if (dbType == DatabaseType.MySQL.ToString())
-			{
-				actorsToLoad = DiaryStorageMySQL.GetActorsToLoad(connectionString, minimumContributionPercent);
-			}
-			else if (dbType == DatabaseType.FileSystem.ToString())
+			if (dbType == DatabaseType.FileSystem.ToString())
 			{
 				actorsToLoad = DiaryStorageFileSystem.GetActorsToLoad(connectionString, minimumContributionPercent);
+			}
+			else if (dbType == DatabaseType.SQLServer.ToString() || dbType == DatabaseType.MySQL.ToString())
+			{
+				// The listing is a query the backend runs, so it leaves the core
+				// together with the backend that answers it.
+				actorsToLoad = StorageProviderRegistry
+					.Require(Enum.Parse<DatabaseType>(dbType))
+					.GetActorsToLoad(connectionString, minimumContributionPercent);
 			}
 			else
 			{
@@ -405,32 +617,44 @@ namespace Puppeteer.EventSourcing.DB
 		// WriteNewActionEntry (sync + async). Use WriteInvocationEntry /
 		// WriteDefineEntry / WriteDefineWithFirstInvocation instead.
 
-		internal void WriteScriptEntry(long entryId, string script, DateTime now, string exposeData = null)
+		internal void WriteScriptEntry(long entryId, string script, DateTime now)
 		{
 			if (IsBuffered)
 			{
 				WaitIfDiskFull();
-				localBuffer.WriteScriptEntry(entryId, script, now, exposeData);
+				try
+				{
+					localBuffer.WriteScriptEntry(entryId, script, now);
+					return;
+				}
+				catch (Exception bufferFailure)
+				{
+					BypassFailedBuffer(bufferFailure);
+				}
 			}
-			else
-			{
-				diaryStorage.DateOfLastActivity = DateTime.Now;
-				diaryStorage.WriteScriptEntry(entryId, script, now, exposeData);
-			}
+
+			diaryStorage.DateOfLastActivity = DateTime.Now;
+			diaryStorage.WriteScriptEntry(entryId, script, now);
 		}
 
-		internal async Task WriteScriptEntryAsync(long entryId, string script, DateTime now, string exposeData = null)
+		internal async Task WriteScriptEntryAsync(long entryId, string script, DateTime now)
 		{
 			if (IsBuffered)
 			{
 				WaitIfDiskFull();
-				await Task.Run(() => localBuffer.WriteScriptEntry(entryId, script, now, exposeData));
+				try
+				{
+					await Task.Run(() => localBuffer.WriteScriptEntry(entryId, script, now));
+					return;
+				}
+				catch (Exception bufferFailure)
+				{
+					BypassFailedBuffer(bufferFailure);
+				}
 			}
-			else
-			{
-				diaryStorage.DateOfLastActivity = DateTime.Now;
-				await diaryStorage.WriteScriptEntryAsync(entryId, script, now, exposeData);
-			}
+
+			diaryStorage.DateOfLastActivity = DateTime.Now;
+			await diaryStorage.WriteScriptEntryAsync(entryId, script, now);
 		}
 
 		// Phase 4 of the Action refactor (project_puppeteer_action_refactor_plan.md):
@@ -438,92 +662,128 @@ namespace Puppeteer.EventSourcing.DB
 		// split-model signed: Define + Invocation are TWO separate journal rows on
 		// the first invocation, so MarkAsSkip on a first invocation cannot
 		// collaterally erase the Define declaration.
-		internal void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		internal void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			if (IsBuffered)
 			{
 				WaitIfDiskFull();
-				localBuffer.WriteDefineEntry(actionId, defineStatementText, entryId, now, exposeData);
+				try
+				{
+					localBuffer.WriteDefineEntry(actionId, defineStatementText, entryId, now);
+					return;
+				}
+				catch (Exception bufferFailure)
+				{
+					BypassFailedBuffer(bufferFailure);
+				}
 			}
-			else
-			{
-				diaryStorage.DateOfLastActivity = DateTime.Now;
-				diaryStorage.WriteDefineEntry(actionId, defineStatementText, entryId, now, exposeData);
-			}
+
+			diaryStorage.DateOfLastActivity = DateTime.Now;
+			diaryStorage.WriteDefineEntry(actionId, defineStatementText, entryId, now);
 		}
 
-		internal async Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		internal async Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			if (IsBuffered)
 			{
 				WaitIfDiskFull();
-				await Task.Run(() => localBuffer.WriteDefineEntry(actionId, defineStatementText, entryId, now, exposeData));
+				try
+				{
+					await Task.Run(() => localBuffer.WriteDefineEntry(actionId, defineStatementText, entryId, now));
+					return;
+				}
+				catch (Exception bufferFailure)
+				{
+					BypassFailedBuffer(bufferFailure);
+				}
 			}
-			else
-			{
-				diaryStorage.DateOfLastActivity = DateTime.Now;
-				await diaryStorage.WriteDefineEntryAsync(actionId, defineStatementText, entryId, now, exposeData);
-			}
+
+			diaryStorage.DateOfLastActivity = DateTime.Now;
+			await diaryStorage.WriteDefineEntryAsync(actionId, defineStatementText, entryId, now);
 		}
 
-		internal void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		internal void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments)
 		{
 			if (IsBuffered)
 			{
 				WaitIfDiskFull();
-				localBuffer.WriteInvocationEntry(actionId, entryId, now, arguments, exposeData);
+				try
+				{
+					localBuffer.WriteInvocationEntry(actionId, entryId, now, arguments);
+					return;
+				}
+				catch (Exception bufferFailure)
+				{
+					BypassFailedBuffer(bufferFailure);
+				}
 			}
-			else
-			{
-				diaryStorage.DateOfLastActivity = DateTime.Now;
-				diaryStorage.WriteInvocationEntry(actionId, entryId, now, arguments, exposeData);
-			}
+
+			diaryStorage.DateOfLastActivity = DateTime.Now;
+			diaryStorage.WriteInvocationEntry(actionId, entryId, now, arguments);
 		}
 
-		internal async Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		internal async Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments)
 		{
 			if (IsBuffered)
 			{
 				WaitIfDiskFull();
-				await Task.Run(() => localBuffer.WriteInvocationEntry(actionId, entryId, now, arguments, exposeData));
+				try
+				{
+					await Task.Run(() => localBuffer.WriteInvocationEntry(actionId, entryId, now, arguments));
+					return;
+				}
+				catch (Exception bufferFailure)
+				{
+					BypassFailedBuffer(bufferFailure);
+				}
 			}
-			else
-			{
-				diaryStorage.DateOfLastActivity = DateTime.Now;
-				await diaryStorage.WriteInvocationEntryAsync(actionId, entryId, now, arguments, exposeData);
-			}
+
+			diaryStorage.DateOfLastActivity = DateTime.Now;
+			await diaryStorage.WriteInvocationEntryAsync(actionId, entryId, now, arguments);
 		}
 
 		// Phase 4 atomic write — see DiaryStorage.cs for the contract. Used by the
 		// ActorHandler cutover on cache miss with parameters: emits the Define +
 		// first Invocation as TWO separate journal rows in a single transactional
 		// unit per backend.
-		internal void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		internal void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
 			if (IsBuffered)
 			{
 				WaitIfDiskFull();
-				localBuffer.WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments, exposeData);
+				try
+				{
+					localBuffer.WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments);
+					return;
+				}
+				catch (Exception bufferFailure)
+				{
+					BypassFailedBuffer(bufferFailure);
+				}
 			}
-			else
-			{
-				diaryStorage.DateOfLastActivity = DateTime.Now;
-				diaryStorage.WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments, exposeData);
-			}
+
+			diaryStorage.DateOfLastActivity = DateTime.Now;
+			diaryStorage.WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments);
 		}
 
-		internal async Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		internal async Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
 			if (IsBuffered)
 			{
 				WaitIfDiskFull();
-				await Task.Run(() => localBuffer.WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments, exposeData));
+				try
+				{
+					await Task.Run(() => localBuffer.WriteDefineWithFirstInvocation(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments));
+					return;
+				}
+				catch (Exception bufferFailure)
+				{
+					BypassFailedBuffer(bufferFailure);
+				}
 			}
-			else
-			{
-				diaryStorage.DateOfLastActivity = DateTime.Now;
-				await diaryStorage.WriteDefineWithFirstInvocationAsync(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments, exposeData);
-			}
+
+			diaryStorage.DateOfLastActivity = DateTime.Now;
+			await diaryStorage.WriteDefineWithFirstInvocationAsync(actionId, defineStatementText, defineEntryId, invocationEntryId, now, arguments);
 		}
 
 		internal long GetLastProcessedEntryId(int followerId)
@@ -538,8 +798,8 @@ namespace Puppeteer.EventSourcing.DB
 			if (followerId <= 0) throw new LanguageException($"Follower id '{followerId}' must be greater than zero");
 			if (entryId <= 0) throw new LanguageException($"Last processed entry id '{entryId}' must be greater than zero");
 
-			if (IsBuffered)
-				localBuffer.SaveLastProcessedEntryId(followerId, entryId);
+			if (localBuffer is DiaryStorageFileSystem buffer)
+				buffer.SaveLastProcessedEntryId(followerId, entryId);
 
 			diaryStorage.SaveLastProcessedEntryId(followerId, entryId);
 		}
@@ -565,15 +825,56 @@ namespace Puppeteer.EventSourcing.DB
 			diaryStorage.ChangePrimaryKey();
 		}
 
+		// The owner's answer to a journal write that failed: the store is let go of the
+		// way a crash would leave it (DiaryStorage.Abandon), and a local buffer stops
+		// replicating. The handles of the replication agent are released by Dispose at
+		// the owner's exit. Never throws: the failure being reported is the write's.
+		internal void Abandon()
+		{
+			if (disposed || abandoned) return;
+			abandoned = true;
+
+			try
+			{
+				if (IsBuffered)
+				{
+					replicationAgent?.Stop();
+					localBuffer?.Abandon();
+				}
+				diaryStorage.Abandon();
+			}
+			catch (Exception)
+			{
+				// Letting go is best effort; the actor already refuses to serve.
+			}
+		}
+
+		// Releases the storage this Diary owns. A Diary has exactly one owner (the
+		// ActorHandler that configured it, or the relocated reaction run that opened it),
+		// so that owner's teardown is the one place this runs from; idempotent so that a
+		// second teardown of the same owner finds nothing to do.
 		public void Dispose()
 		{
+			if (disposed) return;
+			disposed = true;
+
 			if (IsBuffered)
 			{
 				replicationAgent?.Stop();
-				try { replicationAgent?.DrainAndWait(TimeSpan.FromSeconds(30)); } catch (TimeoutException) { }
+				// An abandoned buffer is not drained at exit: the next open resumes the
+				// replication from its persisted progress, as after a crash.
+				if (!abandoned)
+				{
+					try { replicationAgent?.DrainAndWait(TimeSpan.FromSeconds(30)); } catch (TimeoutException) { }
+				}
 				replicationAgent?.Dispose();
 				localBuffer?.Dispose();
 				diskSpaceMonitor?.Dispose();
+				diskFullGate?.Dispose();
+			}
+			else
+			{
+				// A buffer retired by BypassFailedBuffer leaves its gate behind.
 				diskFullGate?.Dispose();
 			}
 			if (diaryStorage is IDisposable disposable)

@@ -23,6 +23,13 @@ namespace Puppeteer.EventSourcing.DB
 		protected readonly string ConnectionString;
 		protected readonly IActorEventJournalClient EventJournalClient;
 
+		// Named after the actor, exactly as the journal table is: a database may host
+		// many actors and this table is keyed by DiaryId - that actor's OWN EntryId,
+		// which restarts at 1 in each journal - with no actor column to tell two apart.
+		// See DiaryStorage for the invariant this protects.
+		protected readonly string EventMaterializationTable;
+		protected readonly string EventMaterializationBufferTable;
+
 		protected EventMaterializationStorage(IActorEventJournalClient eventJournalClient, string connectionString)
 		{
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(connectionString);
@@ -30,6 +37,9 @@ namespace Puppeteer.EventSourcing.DB
 
 			this.EventJournalClient = eventJournalClient;
 			this.ConnectionString = connectionString;
+
+			this.EventMaterializationTable = StorageActorName.TableFor(eventJournalClient.ActorName, "EventMaterialization");
+			this.EventMaterializationBufferTable = StorageActorName.TableFor(eventJournalClient.ActorName, "EventMaterializationBuffer");
 		}
 
 		protected internal abstract bool IsEventMaterialized(long dairyId, string destination);

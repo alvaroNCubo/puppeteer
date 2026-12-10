@@ -14,6 +14,8 @@ namespace Puppeteer.EventSourcing.DB
 		// overwrites the value (equivalent to an UPDATE in SQL).
 		private readonly Dictionary<long, (int ReactionId, DateTime Timestamp)> markerMetadata
 			= new Dictionary<long, (int, DateTime)>();
+		// Many().ExceptLast(): the greatest last seen per (reactionId, key).
+		private readonly Dictionary<int, Dictionary<string, long>> lastsByReaction = new Dictionary<int, Dictionary<string, long>>();
 		private readonly object lockObject = new object();
 
 		internal EventElisionStorageInMemory(IActorEventJournalClient eventJournalClient)
@@ -36,7 +38,7 @@ namespace Puppeteer.EventSourcing.DB
 			return Task.FromResult(IsEventElided(dairyId));
 		}
 
-		protected internal override void MarkEventsAsElided(long[] dairyIds, int reactionId, DateTime timestamp)
+		protected internal override void MarkEventsAsElidedCore(long[] dairyIds, int reactionId, DateTime timestamp)
 		{
 			if (reactionId <= 0) throw new LanguageException($"ReactionId {reactionId} must be greater than zero.");
 			ArgumentNullException.ThrowIfNull(dairyIds);
@@ -61,9 +63,48 @@ namespace Puppeteer.EventSourcing.DB
 			}
 		}
 
-		protected internal override Task MarkEventsAsElidedAsync(long[] dairyIds, int reactionId, DateTime timestamp)
+		protected internal override void MarkSupersededByLastCore(int reactionId, string key, long last, long[] superseded, DateTime timestamp)
 		{
-			MarkEventsAsElided(dairyIds, reactionId, timestamp);
+			ValidateSupersededByLast(reactionId, key, last, superseded);
+
+			lock (lockObject)
+			{
+				if (!lastsByReaction.TryGetValue(reactionId, out Dictionary<string, long> lasts))
+				{
+					lasts = new Dictionary<string, long>(StringComparer.Ordinal);
+					lastsByReaction[reactionId] = lasts;
+				}
+
+				var elided = new List<long>(superseded.Length + 1);
+				elided.AddRange(superseded);
+				if (lasts.TryGetValue(key, out long current) && current != last)
+				{
+					elided.Add(Math.Min(current, last));
+					lasts[key] = Math.Max(current, last);
+				}
+				else
+				{
+					lasts[key] = last;
+				}
+				if (elided.Count > 0) MarkEventsAsElidedCore(elided.ToArray(), reactionId, timestamp);
+			}
+		}
+
+		protected internal override long ReadLast(int reactionId, string key)
+		{
+			ArgumentNullException.ThrowIfNull(key);
+			if (reactionId <= 0) throw new LanguageException($"ReactionId {reactionId} must be greater than zero.");
+
+			lock (lockObject)
+			{
+				return lastsByReaction.TryGetValue(reactionId, out Dictionary<string, long> lasts)
+					&& lasts.TryGetValue(key, out long last) ? last : 0;
+			}
+		}
+
+		protected internal override Task MarkEventsAsElidedCoreAsync(long[] dairyIds, int reactionId, DateTime timestamp)
+		{
+			MarkEventsAsElidedCore(dairyIds, reactionId, timestamp);
 			return Task.CompletedTask;
 		}
 
@@ -161,6 +202,7 @@ namespace Puppeteer.EventSourcing.DB
 				elidedEvents.Clear();
 				eventsByReaction.Clear();
 				markerMetadata.Clear();
+				lastsByReaction.Clear();
 			}
 		}
 

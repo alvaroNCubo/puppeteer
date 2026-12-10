@@ -54,6 +54,14 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		// but eases debugging).
 		internal void WriteBatch(byte[] payload)
 		{
+			WriteBatch(payload, flushToDisk: true);
+		}
+
+		// flushToDisk false leaves the batch to the OS cache: a crash may lose it, or
+		// leave it torn, and a torn batch fails TryDecodeBatch and is skipped. Only for
+		// markers replay can recompute.
+		internal void WriteBatch(byte[] payload, bool flushToDisk)
+		{
 			if (payload == null) throw new ArgumentNullException(nameof(payload));
 
 			string guid = Guid.NewGuid().ToString("N");
@@ -64,7 +72,7 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
 			{
 				fs.Write(payload, 0, payload.Length);
-				fs.Flush(true);
+				fs.Flush(flushToDisk);
 			}
 
 			// File.Move without overwrite: if by some miracle a file already exists

@@ -36,6 +36,7 @@ namespace Puppeteer
 		private readonly ActorHandler handler;
 		private long? untilEntryId;
 		private bool forced;
+		private bool evenIfNothingElided;
 
 		internal DistillCommand(ActorHandler handler)
 		{
@@ -62,17 +63,35 @@ namespace Puppeteer
 			return this;
 		}
 
+		// Runs the Distill even when this actor recorded no elision marker since its last
+		// Distill: for a store that another process marks, or to sweep after an external
+		// change the elision count cannot see.
+		public DistillCommand EvenIfNothingElided()
+		{
+			this.evenIfNothingElided = true;
+			return this;
+		}
+
 		// Mandatory terminator: triggers execution. Without this method the
 		// builder configures but executes nothing. Explicit pattern to avoid
 		// side effects in getters / implicit configurator.
-		public void Now()
+		//
+		// Returns false, without touching the journal or validating destinations, when no
+		// elision marker was recorded since the last Distill completed: a periodic Distill
+		// on a quiet actor costs nothing. A marker recorded while a Distill runs keeps the
+		// actor dirty, so the next call runs. The first call after a start or a
+		// rehydration always runs.
+		public bool Now()
 		{
+			if (!evenIfNothingElided && handler.NothingToDistill) return false;
+
 			if (!forced)
 			{
 				ValidateMaterializeInvariant();
 			}
 
 			handler.Distill();
+			return true;
 		}
 
 		private void ValidateMaterializeInvariant()

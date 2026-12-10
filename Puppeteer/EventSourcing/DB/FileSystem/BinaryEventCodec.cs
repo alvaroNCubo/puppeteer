@@ -39,26 +39,18 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		private const byte TYPE_MASK = 0x3F;
 
 		internal static byte[] EncodeScriptEvent(long entryId, DateTime occurredAt, string script,
-			PayloadCompression compression = PayloadCompression.None, EncryptionMode encryption = EncryptionMode.None, byte[] encryptionKey = null,
-			string exposeData = null)
+			PayloadCompression compression = PayloadCompression.None, EncryptionMode encryption = EncryptionMode.None, byte[] encryptionKey = null)
 		{
 			if (script == null) throw new ArgumentNullException(nameof(script));
 
 			byte[] scriptBytes = Encoding.UTF8.GetBytes(script);
 			byte[] payloadBytes = ApplyTransformations(scriptBytes, compression, encryption, encryptionKey);
 
-			byte[] exposeBytes = Array.Empty<byte>();
-			if (exposeData != null)
-			{
-				byte[] rawExposeBytes = Encoding.UTF8.GetBytes(exposeData);
-				exposeBytes = ApplyTransformations(rawExposeBytes, compression, encryption, encryptionKey);
-			}
-
 			byte typeByte = (byte)EventRecordType.Script;
 			if (compression != PayloadCompression.None) typeByte |= COMPRESSION_BIT;
 			if (encryption != EncryptionMode.None) typeByte |= ENCRYPTION_BIT;
 
-			int bodySize = 1 + 8 + 8 + 4 + payloadBytes.Length + 4 + exposeBytes.Length;
+			int bodySize = 1 + 8 + 8 + 4 + payloadBytes.Length;
 			int totalSize = 4 + bodySize + 4;
 
 			byte[] buffer = new byte[totalSize];
@@ -73,12 +65,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			WriteInt32(buffer, ref offset, payloadBytes.Length);
 			Buffer.BlockCopy(payloadBytes, 0, buffer, offset, payloadBytes.Length);
 			offset += payloadBytes.Length;
-			WriteInt32(buffer, ref offset, exposeBytes.Length);
-			if (exposeBytes.Length > 0)
-			{
-				Buffer.BlockCopy(exposeBytes, 0, buffer, offset, exposeBytes.Length);
-				offset += exposeBytes.Length;
-			}
 
 			uint crc = ComputeCrc32(buffer, bodyStart, offset - bodyStart);
 			WriteUInt32(buffer, ref offset, crc);
@@ -87,26 +73,18 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		}
 
 		internal static byte[] EncodeActionEvent(long entryId, DateTime occurredAt, int actionId, string arguments,
-			PayloadCompression compression = PayloadCompression.None, EncryptionMode encryption = EncryptionMode.None, byte[] encryptionKey = null,
-			string exposeData = null)
+			PayloadCompression compression = PayloadCompression.None, EncryptionMode encryption = EncryptionMode.None, byte[] encryptionKey = null)
 		{
 			if (arguments == null) throw new ArgumentNullException(nameof(arguments));
 
 			byte[] argsBytes = Encoding.UTF8.GetBytes(arguments);
 			byte[] payloadBytes = ApplyTransformations(argsBytes, compression, encryption, encryptionKey);
 
-			byte[] exposeBytes = Array.Empty<byte>();
-			if (exposeData != null)
-			{
-				byte[] rawExposeBytes = Encoding.UTF8.GetBytes(exposeData);
-				exposeBytes = ApplyTransformations(rawExposeBytes, compression, encryption, encryptionKey);
-			}
-
 			byte typeByte = (byte)EventRecordType.Action;
 			if (compression != PayloadCompression.None) typeByte |= COMPRESSION_BIT;
 			if (encryption != EncryptionMode.None) typeByte |= ENCRYPTION_BIT;
 
-			int bodySize = 1 + 8 + 8 + 4 + 4 + payloadBytes.Length + 4 + exposeBytes.Length;
+			int bodySize = 1 + 8 + 8 + 4 + 4 + payloadBytes.Length;
 			int totalSize = 4 + bodySize + 4;
 
 			byte[] buffer = new byte[totalSize];
@@ -122,12 +100,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			WriteInt32(buffer, ref offset, payloadBytes.Length);
 			Buffer.BlockCopy(payloadBytes, 0, buffer, offset, payloadBytes.Length);
 			offset += payloadBytes.Length;
-			WriteInt32(buffer, ref offset, exposeBytes.Length);
-			if (exposeBytes.Length > 0)
-			{
-				Buffer.BlockCopy(exposeBytes, 0, buffer, offset, exposeBytes.Length);
-				offset += exposeBytes.Length;
-			}
 
 			uint crc = ComputeCrc32(buffer, bodyStart, offset - bodyStart);
 			WriteUInt32(buffer, ref offset, crc);
@@ -140,16 +112,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			out string scriptOrArguments, out int actionId,
 			PayloadCompression compression = PayloadCompression.None, EncryptionMode encryption = EncryptionMode.None, byte[] encryptionKey = null)
 		{
-			return TryDecode(recordBuffer, recordLength, out eventType, out entryId, out occurredAt,
-				out scriptOrArguments, out actionId, out _, compression, encryption, encryptionKey);
-		}
-
-		internal static bool TryDecode(byte[] recordBuffer, int recordLength,
-			out EventRecordType eventType, out long entryId, out DateTime occurredAt,
-			out string scriptOrArguments, out int actionId,
-			out string exposeData,
-			PayloadCompression compression = PayloadCompression.None, EncryptionMode encryption = EncryptionMode.None, byte[] encryptionKey = null)
-		{
 			if (recordBuffer == null) throw new ArgumentNullException(nameof(recordBuffer));
 
 			eventType = EventRecordType.Script;
@@ -157,7 +119,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			occurredAt = default;
 			scriptOrArguments = null;
 			actionId = 0;
-			exposeData = null;
 
 			if (recordLength < 22) return false;
 
@@ -200,19 +161,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			byte[] decodedPayload = ReverseTransformations(payloadBytes, isCompressed, isEncrypted, encryption, encryptionKey);
 			scriptOrArguments = Encoding.UTF8.GetString(decodedPayload);
 
-			if (offset + 4 <= crcOffset)
-			{
-				int exposeLen = ReadInt32(recordBuffer, ref offset);
-				if (exposeLen > 0 && offset + exposeLen <= crcOffset)
-				{
-					byte[] exposeBytes = new byte[exposeLen];
-					Buffer.BlockCopy(recordBuffer, offset, exposeBytes, 0, exposeLen);
-
-					byte[] decodedExpose = ReverseTransformations(exposeBytes, isCompressed, isEncrypted, encryption, encryptionKey);
-					exposeData = Encoding.UTF8.GetString(decodedExpose);
-				}
-			}
-
 			return true;
 		}
 
@@ -224,26 +172,18 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		// (`define action <id> (params) as <body> end;`) instead of the
 		// invocation arguments.
 		internal static byte[] EncodeDefineEvent(long entryId, DateTime occurredAt, int actionId, string defineStatementText,
-			PayloadCompression compression = PayloadCompression.None, EncryptionMode encryption = EncryptionMode.None, byte[] encryptionKey = null,
-			string exposeData = null)
+			PayloadCompression compression = PayloadCompression.None, EncryptionMode encryption = EncryptionMode.None, byte[] encryptionKey = null)
 		{
 			if (defineStatementText == null) throw new ArgumentNullException(nameof(defineStatementText));
 
 			byte[] defineBytes = Encoding.UTF8.GetBytes(defineStatementText);
 			byte[] definePayload = ApplyTransformations(defineBytes, compression, encryption, encryptionKey);
 
-			byte[] exposeBytes = Array.Empty<byte>();
-			if (exposeData != null)
-			{
-				byte[] rawExposeBytes = Encoding.UTF8.GetBytes(exposeData);
-				exposeBytes = ApplyTransformations(rawExposeBytes, compression, encryption, encryptionKey);
-			}
-
 			byte typeByte = (byte)EventRecordType.Define;
 			if (compression != PayloadCompression.None) typeByte |= COMPRESSION_BIT;
 			if (encryption != EncryptionMode.None) typeByte |= ENCRYPTION_BIT;
 
-			int bodySize = 1 + 8 + 8 + 4 + 4 + definePayload.Length + 4 + exposeBytes.Length;
+			int bodySize = 1 + 8 + 8 + 4 + 4 + definePayload.Length;
 			int totalSize = 4 + bodySize + 4;
 
 			byte[] buffer = new byte[totalSize];
@@ -259,12 +199,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			WriteInt32(buffer, ref offset, definePayload.Length);
 			Buffer.BlockCopy(definePayload, 0, buffer, offset, definePayload.Length);
 			offset += definePayload.Length;
-			WriteInt32(buffer, ref offset, exposeBytes.Length);
-			if (exposeBytes.Length > 0)
-			{
-				Buffer.BlockCopy(exposeBytes, 0, buffer, offset, exposeBytes.Length);
-				offset += exposeBytes.Length;
-			}
 
 			uint crc = ComputeCrc32(buffer, bodyStart, offset - bodyStart);
 			WriteUInt32(buffer, ref offset, crc);
@@ -278,7 +212,7 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 		// carry arguments — first invocation is a separate record.
 		internal static bool TryDecodeDefine(byte[] recordBuffer, int recordLength,
 			out long entryId, out DateTime occurredAt,
-			out int actionId, out string defineStatementText, out string exposeData,
+			out int actionId, out string defineStatementText,
 			PayloadCompression compression = PayloadCompression.None, EncryptionMode encryption = EncryptionMode.None, byte[] encryptionKey = null)
 		{
 			if (recordBuffer == null) throw new ArgumentNullException(nameof(recordBuffer));
@@ -287,7 +221,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			occurredAt = default;
 			actionId = 0;
 			defineStatementText = null;
-			exposeData = null;
 
 			if (recordLength < 22) return false;
 
@@ -318,19 +251,6 @@ namespace Puppeteer.EventSourcing.DB.FileSystem
 			offset += definePayloadLen;
 			byte[] decodedDefine = ReverseTransformations(definePayload, isCompressed, isEncrypted, encryption, encryptionKey);
 			defineStatementText = Encoding.UTF8.GetString(decodedDefine);
-
-			if (offset + 4 <= crcOffset)
-			{
-				int exposeLen = ReadInt32(recordBuffer, ref offset);
-				if (exposeLen > 0 && offset + exposeLen <= crcOffset)
-				{
-					byte[] exposeBytes = new byte[exposeLen];
-					Buffer.BlockCopy(recordBuffer, offset, exposeBytes, 0, exposeLen);
-
-					byte[] decodedExpose = ReverseTransformations(exposeBytes, isCompressed, isEncrypted, encryption, encryptionKey);
-					exposeData = Encoding.UTF8.GetString(decodedExpose);
-				}
-			}
 
 			return true;
 		}
