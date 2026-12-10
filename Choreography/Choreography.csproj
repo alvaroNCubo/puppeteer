@@ -8,7 +8,7 @@
     <Title>Choreography</Title>
     <Description>Patrones de arquitectura distribuida para Puppeteer. StageManager implementa Replicated State Machine over an opportunistic P2P transport.</Description>
     <Company>NCubo Ideas</Company>
-    <Copyright>Copyright Â© 2025</Copyright>
+    <Copyright>Copyright © 2025</Copyright>
     <GenerateDocumentationFile>False</GenerateDocumentationFile>
     <VersionPrefix>0.1.0</VersionPrefix>
     <AssemblyVersion>0.1.0</AssemblyVersion>
@@ -49,7 +49,7 @@
     <!-- Paper 7 Phase 1 existence-proof harness needs the same access to
          InMemoryTransport (sealed internal, exposes the ClearRegistry test
          helper) that UnitTestChoreography uses. The harness lives outside
-         Puppeteer.sln by design â€” see UnitTestPaper7EShop/UnitTestPaper7EShop.csproj. -->
+         Puppeteer.sln by design — see UnitTestPaper7EShop/UnitTestPaper7EShop.csproj. -->
     <InternalsVisibleTo Include="UnitTestPaper7EShop" />
   </ItemGroup>
 

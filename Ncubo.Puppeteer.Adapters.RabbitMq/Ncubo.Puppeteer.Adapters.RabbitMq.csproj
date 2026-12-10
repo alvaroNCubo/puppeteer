@@ -10,7 +10,7 @@
     <Title>Ncubo.Puppeteer.Adapters.RabbitMq</Title>
     <Description>RabbitMQ binding of the Choreography message broker seam: ordered lanes addressed by actor identity, a message settled only once its handler returned, one active consumer per lane enforced by the broker, and an orderly stop for red-black handovers. A light medium for development loops and small deployments; the same code runs over Kafka.</Description>
     <Company>NCubo Ideas</Company>
-    <Copyright>Copyright Â© 2026</Copyright>
+    <Copyright>Copyright © 2026</Copyright>
     <VersionPrefix>2.0.1</VersionPrefix>
     <AssemblyVersion>2.0.1</AssemblyVersion>
     <PackageId>Ncubo.Puppeteer.Adapters.RabbitMq</PackageId>

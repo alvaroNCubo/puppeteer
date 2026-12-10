@@ -12,7 +12,7 @@
     <Title>Ncubo.Puppeteer.Adapters</Title>
     <Description>Host-integration adapters for Puppeteer. Keeps host-only concerns (ASP.NET Core, transport, persistence providers) OUT of the WASM-hostable core (Puppeteer / Choreography) so an actor can run as a Paper 10 'criatura'. First piece: ValueTask&lt;IActionResult&gt; perform ergonomics.</Description>
     <Company>NCubo Ideas</Company>
-    <Copyright>Copyright Â© 2026</Copyright>
+    <Copyright>Copyright © 2026</Copyright>
     <!-- Mirrors the core's assembly identity; the package version is supplied by
          the pipeline (-p:Version) so all four packages ship as one matched set. -->
     <VersionPrefix>2.0.1</VersionPrefix>

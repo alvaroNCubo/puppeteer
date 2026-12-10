@@ -11,7 +11,7 @@
     <Title>Ncubo.Puppeteer.Adapters.Mqtt</Title>
     <Description>MQTT 5 transport for the Choreography StageManager and tell bus: store-and-forward through a broker with persistent sessions, so a Stage that was down receives what its peers sent meanwhile and resumes its channels without a new handshake. Frames are encrypted end to end between Stages; the broker forwards ciphertext.</Description>
     <Company>NCubo Ideas</Company>
-    <Copyright>Copyright Â© 2026</Copyright>
+    <Copyright>Copyright © 2026</Copyright>
     <VersionPrefix>2.0.1</VersionPrefix>
     <AssemblyVersion>2.0.1</AssemblyVersion>
     <PackageId>Ncubo.Puppeteer.Adapters.Mqtt</PackageId>

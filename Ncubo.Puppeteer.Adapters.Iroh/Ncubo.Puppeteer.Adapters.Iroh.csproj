@@ -17,7 +17,7 @@
     <Title>Ncubo.Puppeteer.Adapters.Iroh</Title>
     <Description>Iroh (QUIC, hole-punching, relay-assisted) transport for the Choreography StageManager. Dials a Stage by its public key through the iroh network instead of by IP and port. Carries the native iroh binding, which is why it lives apart from the managed-only networking adapter.</Description>
     <Company>NCubo Ideas</Company>
-    <Copyright>Copyright Â© 2026</Copyright>
+    <Copyright>Copyright © 2026</Copyright>
     <VersionPrefix>2.0.1</VersionPrefix>
     <AssemblyVersion>2.0.1</AssemblyVersion>
     <PackageId>Ncubo.Puppeteer.Adapters.Iroh</PackageId>

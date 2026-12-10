@@ -11,7 +11,7 @@
     <Title>Ncubo.Puppeteer.Adapters.Kafka</Title>
     <Description>Kafka binding of the Choreography message broker seam (Confluent.Kafka): a partition is a lane addressed by actor identity, an offset is stored only once its handler returned, and an orderly stop commits and closes for red-black handovers. Speaks the Kafka protocol, so it runs against Apache Kafka or a Kafka-compatible broker such as Redpanda.</Description>
     <Company>NCubo Ideas</Company>
-    <Copyright>Copyright Â© 2026</Copyright>
+    <Copyright>Copyright © 2026</Copyright>
     <VersionPrefix>2.0.1</VersionPrefix>
     <AssemblyVersion>2.0.1</AssemblyVersion>
     <PackageId>Ncubo.Puppeteer.Adapters.Kafka</PackageId>
