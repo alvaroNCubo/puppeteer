@@ -16,14 +16,15 @@ namespace Puppeteer.EventSourcing.DB
 	{
 		private const string RETRY_TCP_TAG = "//TCP PROVIDER ERROR. IT IS A RETRY";
 
+		// Set once the pre-existing diary's bare tables have been considered, so the
+		// adoption stays off the rehydration path (CreateDiary re-runs on every replay).
+		private bool legacyGlobalTablesAdopted;
+
 		private readonly string sqlServerWriteScriptCommand;
 		private readonly string sqlServerWriteDefineCommand;
 		private readonly string sqlServerWriteInvocationCommand;
-		private readonly string sqlServerWriteScriptCommandWithExposeData;
-		private readonly string sqlServerWriteDefineCommandWithExposeData;
-		private readonly string sqlServerWriteInvocationCommandWithExposeData;
-		// Phase 6 of the Action refactor: dropped sqlServerWriteActionCommand,
-		// sqlServerWriteNewActionCommand, and their *WithExposeData variants. The
+		// Phase 6 of the Action refactor: dropped sqlServerWriteActionCommand and
+		// sqlServerWriteNewActionCommand. The
 		// post-refactor write API is WriteScriptEntry / WriteDefineEntry /
 		// WriteInvocationEntry / WriteDefineWithFirstInvocation. The legacy
 		// _ACTION lateral table is gone.
@@ -43,18 +44,6 @@ namespace Puppeteer.EventSourcing.DB
 
 			// Invocation rows: script = NULL, action = actionId, arguments = args.
 			sqlServerWriteInvocationCommand = $"INSERT INTO {Name} (id, occurredAt, script, action, arguments) VALUES (@EntryId, @OccurredAt, NULL, @ActionID, @Arguments)";
-
-			sqlServerWriteScriptCommandWithExposeData = $@"
-				{sqlServerWriteScriptCommand};
-				INSERT INTO ExposeData (DiaryId, ExposeJson) VALUES (@DiaryId, @ExposeJson);";
-
-			sqlServerWriteDefineCommandWithExposeData = $@"
-				{sqlServerWriteDefineCommand};
-				INSERT INTO ExposeData (DiaryId, ExposeJson) VALUES (@DiaryId, @ExposeJson);";
-
-			sqlServerWriteInvocationCommandWithExposeData = $@"
-				{sqlServerWriteInvocationCommand};
-				INSERT INTO ExposeData (DiaryId, ExposeJson) VALUES (@DiaryId, @ExposeJson);";
 
 			eventElisionStorage = new EventElisionStorageSQLServer(eventJournalClient, connectionString);
 			eventMaterializationStorage = new EventMaterializationStorageSQLServer(eventJournalClient, connectionString);
@@ -126,6 +115,95 @@ namespace Puppeteer.EventSourcing.DB
 		}
 
 
+		// A diary written before the tables beside the journal were named after the actor
+		// carries them under their bare names. Creating the per-actor tables empty would
+		// leave every Reaction with a zero cursor and replay the whole journal - for a
+		// reaction with an emit Action, re-emitting the entire history. So the first start
+		// against a PRE-EXISTING diary adopts what the bare tables hold.
+		//
+		// Two guards keep the adoption from inventing history. It runs only when the
+		// journal table already existed - a brand-new actor joining a database other actors
+		// already use must start at zero, not inherit their cursors - and only into a
+		// per-actor table that is still empty, so it can never run twice or overwrite live
+		// rows.
+		//
+		// What is copied, and why the rest is not:
+		//  - The DiaryId-keyed tables are filtered through THIS actor's journal, so a row is
+		//    adopted only when the actor owns the entry it points at. In the ordinary
+		//    one-actor database that is exact.
+		//  - The reaction registry and the destination registry cannot be attributed at all
+		//    - that missing attribution is the defect being fixed - so they are copied
+		//    whole. Where the database held one actor that is exact; where two actors had
+		//    already collapsed onto a shared cursor, both inherit that cursor, which for the
+		//    actor that never ran is where it already stood.
+		//  - The staging buffers hold nothing between operations.
+		//  - Follower is left alone: its rows are read through a column its own legacy
+		//    provisioning did not name the same way, so an automatic copy would be a guess.
+		//    A follower that resumes from zero re-reads the journal and catches up.
+		private void AdoptLegacyGlobalTables()
+		{
+			if (legacyGlobalTablesAdopted) return;
+			legacyGlobalTablesAdopted = true;
+
+			(string Legacy, string PerActor, string Columns, bool JournalFiltered)[] adoptions =
+			{
+				("Reaction", ReactionTable, "Id, Reaction", false),
+				("ReactionCheckpoint", ReactionCheckpointTable, "ReactionId, Pattern, DiaryId, ConfirmedDiaryId", false),
+				("ReactionFrontier", ReactionFrontierTable, "ReactionId, HighWater, ClosedFrontier", false),
+				("MaterializationCheckpoint", StorageActorName.TableFor(Name, "MaterializationCheckpoint"),
+					"Destination, RegisteredAtEntryId, LastConfirmedEntryId, RegisteredAt, ConfirmedAt", false),
+				("EventElision", EventElisionTable, "DiaryId, ReactionId, Timestamp", true),
+				("EventMaterialization", StorageActorName.TableFor(Name, "EventMaterialization"),
+					"DiaryId, ReactionId, Destination, Timestamp", true),
+			};
+
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
+			{
+				connection.Open();
+
+				foreach (var adoption in adoptions)
+				{
+					if (!TableExists(connection, adoption.Legacy)) continue;
+					if (!TableIsEmpty(connection, adoption.PerActor)) continue;
+
+					// No column of these tables shares a name with a journal column, so the
+					// filtered copy needs no aliasing.
+					string copy = adoption.JournalFiltered
+						? $"INSERT INTO [{adoption.PerActor}] ({adoption.Columns}) SELECT {adoption.Columns} " +
+						  $"FROM [{adoption.Legacy}] src INNER JOIN [{Name}] j ON j.id = src.DiaryId"
+						: $"INSERT INTO [{adoption.PerActor}] ({adoption.Columns}) SELECT {adoption.Columns} FROM [{adoption.Legacy}]";
+
+					// The registry id is IDENTITY, and it is the key ReactionCheckpoint and
+					// ReactionFrontier point at, so the adopted rows must keep the value they had.
+					if (adoption.PerActor == ReactionTable)
+						copy = $"SET IDENTITY_INSERT [{adoption.PerActor}] ON; {copy}; SET IDENTITY_INSERT [{adoption.PerActor}] OFF;";
+
+					using (SqlCommand command = new SqlCommand(copy, connection))
+					{
+						command.ExecuteNonQuery();
+					}
+				}
+			}
+		}
+
+		private static bool TableExists(SqlConnection connection, string tableName)
+		{
+			using (SqlCommand command = new SqlCommand(
+				"SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = @TableName", connection))
+			{
+				command.Parameters.AddWithValue("@TableName", tableName);
+				return Convert.ToInt64(command.ExecuteScalar()) > 0;
+			}
+		}
+
+		private static bool TableIsEmpty(SqlConnection connection, string tableName)
+		{
+			using (SqlCommand command = new SqlCommand($"SELECT COUNT(*) FROM (SELECT TOP 1 1 AS probe FROM [{tableName}]) p", connection))
+			{
+				return Convert.ToInt64(command.ExecuteScalar()) == 0;
+			}
+		}
+
 		private async Task<bool> CreateDiaryAsync(string tableName)
 		{
 			bool created = false;
@@ -160,22 +238,25 @@ namespace Puppeteer.EventSourcing.DB
 
 			statement
 				.Append("IF NOT EXISTS(")
-				.Append("SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'Reaction')")
+				.Append($"SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{ReactionTable}')")
 				.Append(" BEGIN")
-				.Append("	create table Reaction")
+				.Append($"	create table [{ReactionTable}]")
 				.Append("	(")
 				.Append("		Id INT NOT NULL IDENTITY(1,1) PRIMARY KEY,")
 				.Append("		Reaction NVARCHAR(MAX) NOT NULL,")
 				.Append("		ReactionHash AS CONVERT(BINARY(32), HASHBYTES('SHA2_256', Reaction)) PERSISTED,")
-				.Append("		CONSTRAINT UQ_Reaction_ReactionHash UNIQUE (ReactionHash)")
+				// A UNIQUE constraint is named at DATABASE scope in SQL Server, so the
+				// constraint carries the actor too - otherwise the second actor's CREATE
+				// fails on a name the first one already took.
+				.Append($"		CONSTRAINT UQ_{ReactionTable}_ReactionHash UNIQUE (ReactionHash)")
 				.Append("	);")
 				.Append(" END;\n");
 
 			statement
 				.Append("IF NOT EXISTS(")
-				.Append("SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'ReactionCheckpoint')")
+				.Append($"SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{ReactionCheckpointTable}')")
 				.Append(" BEGIN")
-				.Append("	CREATE TABLE [dbo].[ReactionCheckpoint] (")
+				.Append($"	CREATE TABLE [dbo].[{ReactionCheckpointTable}] (")
 				.Append("		[ReactionId] INT NOT NULL,")
 				.Append("		[Pattern] INT NOT NULL,")
 				.Append("		[DiaryId] BIGINT NOT NULL DEFAULT 0,")
@@ -187,9 +268,9 @@ namespace Puppeteer.EventSourcing.DB
 			// Resume optimization (checkpoint redesign, step 2): two global cursors per reaction.
 			statement
 				.Append("IF NOT EXISTS(")
-				.Append("SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'ReactionFrontier')")
+				.Append($"SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{ReactionFrontierTable}')")
 				.Append(" BEGIN")
-				.Append("	CREATE TABLE [dbo].[ReactionFrontier] (")
+				.Append($"	CREATE TABLE [dbo].[{ReactionFrontierTable}] (")
 				.Append("		[ReactionId] INT NOT NULL,")
 				.Append("		[HighWater] BIGINT NOT NULL DEFAULT 0,")
 				.Append("		[ClosedFrontier] BIGINT NOT NULL DEFAULT 0,")
@@ -197,30 +278,14 @@ namespace Puppeteer.EventSourcing.DB
 				.Append("	);")
 				.Append(" END;\n");
 
-			statement.Append(@"
-				IF NOT EXISTS(SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'Follower')
+			statement.Append($@"
+				IF NOT EXISTS(SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{FollowerTable}')
 				BEGIN
-					create table Follower
+					create table [{FollowerTable}]
 					(
 						FollowerId INT NOT NULL PRIMARY KEY,
 						DiaryId BIGINT NOT NULL,
 						Description VARCHAR(45) NOT NULL
-					)
-				END;
-			");
-
-			// ExposeData: optional lateral table (one row per event that executed expose).
-			// The follower path forces includeExposeData=true and its replay SELECT
-			// does a LEFT JOIN ExposeData, so the table must always exist — just like
-			// Reaction/ReactionCheckpoint/ReactionFrontier/Follower. Reported by a follower deployment
-			// 2.0.1-beta.9817. The column is DiaryId (not DairyId): it is the one the engine reads in
-			// the JOIN and in the INSERT INTO ExposeData (DiaryId, ExposeJson).
-			statement.Append(@"
-				IF NOT EXISTS(SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'ExposeData')
-				BEGIN
-					CREATE TABLE [dbo].[ExposeData] (
-						[DiaryId] BIGINT NOT NULL PRIMARY KEY,
-						[ExposeJson] NVARCHAR(MAX) NOT NULL
 					)
 				END;
 			");
@@ -240,6 +305,8 @@ namespace Puppeteer.EventSourcing.DB
 				}
 				await connection.CloseAsync();
 			}
+
+			if (!created) AdoptLegacyGlobalTables();
 
 			return created;
 		}
@@ -273,22 +340,25 @@ namespace Puppeteer.EventSourcing.DB
 
 			statement
 				.Append("IF NOT EXISTS(")
-				.Append("SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'Reaction')")
+				.Append($"SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{ReactionTable}')")
 				.Append(" BEGIN")
-				.Append("	create table Reaction")
+				.Append($"	create table [{ReactionTable}]")
 				.Append("	(")
 				.Append("		Id INT NOT NULL IDENTITY(1,1) PRIMARY KEY,")
 				.Append("		Reaction NVARCHAR(MAX) NOT NULL,")
 				.Append("		ReactionHash AS CONVERT(BINARY(32), HASHBYTES('SHA2_256', Reaction)) PERSISTED,")
-				.Append("		CONSTRAINT UQ_Reaction_ReactionHash UNIQUE (ReactionHash)")
+				// A UNIQUE constraint is named at DATABASE scope in SQL Server, so the
+				// constraint carries the actor too - otherwise the second actor's CREATE
+				// fails on a name the first one already took.
+				.Append($"		CONSTRAINT UQ_{ReactionTable}_ReactionHash UNIQUE (ReactionHash)")
 				.Append("	);")
 				.Append(" END;\n");
 
 			statement
 				.Append("IF NOT EXISTS(")
-				.Append("SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'ReactionCheckpoint')")
+				.Append($"SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{ReactionCheckpointTable}')")
 				.Append(" BEGIN")
-				.Append("	CREATE TABLE [dbo].[ReactionCheckpoint] (")
+				.Append($"	CREATE TABLE [dbo].[{ReactionCheckpointTable}] (")
 				.Append("		[ReactionId] INT NOT NULL,")
 				.Append("		[Pattern] INT NOT NULL,")
 				.Append("		[DiaryId] BIGINT NOT NULL DEFAULT 0,")
@@ -300,9 +370,9 @@ namespace Puppeteer.EventSourcing.DB
 			// Resume optimization (checkpoint redesign, step 2): two global cursors per reaction.
 			statement
 				.Append("IF NOT EXISTS(")
-				.Append("SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'ReactionFrontier')")
+				.Append($"SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{ReactionFrontierTable}')")
 				.Append(" BEGIN")
-				.Append("	CREATE TABLE [dbo].[ReactionFrontier] (")
+				.Append($"	CREATE TABLE [dbo].[{ReactionFrontierTable}] (")
 				.Append("		[ReactionId] INT NOT NULL,")
 				.Append("		[HighWater] BIGINT NOT NULL DEFAULT 0,")
 				.Append("		[ClosedFrontier] BIGINT NOT NULL DEFAULT 0,")
@@ -310,30 +380,14 @@ namespace Puppeteer.EventSourcing.DB
 				.Append("	);")
 				.Append(" END;\n");
 
-			statement.Append(@"
-				IF NOT EXISTS(SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'Follower')
+			statement.Append($@"
+				IF NOT EXISTS(SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{FollowerTable}')
 				BEGIN
-					create table Follower
+					create table [{FollowerTable}]
 					(
 						FollowerId INT NOT NULL PRIMARY KEY,
 						DiaryId BIGINT NOT NULL,
 						Description VARCHAR(45) NOT NULL
-					)
-				END;
-			");
-
-			// ExposeData: optional lateral table (one row per event that executed expose).
-			// The follower path forces includeExposeData=true and its replay SELECT
-			// does a LEFT JOIN ExposeData, so the table must always exist — just like
-			// Reaction/ReactionCheckpoint/ReactionFrontier/Follower. Reported by a follower deployment
-			// 2.0.1-beta.9817. The column is DiaryId (not DairyId): it is the one the engine reads in
-			// the JOIN and in the INSERT INTO ExposeData (DiaryId, ExposeJson).
-			statement.Append(@"
-				IF NOT EXISTS(SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'ExposeData')
-				BEGIN
-					CREATE TABLE [dbo].[ExposeData] (
-						[DiaryId] BIGINT NOT NULL PRIMARY KEY,
-						[ExposeJson] NVARCHAR(MAX) NOT NULL
 					)
 				END;
 			");
@@ -354,6 +408,8 @@ namespace Puppeteer.EventSourcing.DB
 				}
 				connection.Close();
 			}
+
+			if (!created) AdoptLegacyGlobalTables();
 
 			return created;
 		}
@@ -390,7 +446,7 @@ namespace Puppeteer.EventSourcing.DB
 			}
 		}
 
-		protected internal override long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId = 0, bool includeExposeData = false)
+		protected internal override long RehydrateFromEvent(IActorEventJournalClient client, long afterEntryId = 0)
 		{
 			ArgumentNullException.ThrowIfNull(client);
 
@@ -401,6 +457,7 @@ namespace Puppeteer.EventSourcing.DB
 			long delta = 0;
 			bool shouldExit = false;
 			int leaderInitializationCount = 0;
+			long journaledHead = 0;
 
 			// Forward replay: events in ascending id order.
 			string orderByClause = "ORDER BY d.id ASC";
@@ -414,20 +471,31 @@ namespace Puppeteer.EventSourcing.DB
 					// Materialize v2 / Phase 0.5: the journal Skip column is authoritative
 					// for rehydration. Replaces LEFT JOIN EventElision with WHERE d.[Skip] = 0.
 					// EventElisionStorageSQLServer.MarkEventsAsElided sets Skip = 1 transactionally.
+					//
+					// The head travels with the count instead of in a query of its own. The
+					// replay must hand back the last entry id the journal ever ISSUED, gaps
+					// included, and the scan below cannot see the seats it filters out. Same
+					// range, same clustered-index scan, same single round trip: the filter
+					// moves from the WHERE clause into the aggregate, so one row now answers
+					// both "how many are there to reproduce" and "how far does the journal
+					// reach".
 					string sqlCount = $@"
-						SELECT Count_Big(*) Cantidad
+						SELECT ISNULL(SUM(CONVERT(BIGINT, CASE WHEN d.[Skip] = 0 THEN 1 ELSE 0 END)), 0) Cantidad,
+						       ISNULL(MAX(d.id), 0) JournaledHead
 						FROM {base.Name} d WITH (NOLOCK)
-						WHERE d.[Skip] = 0 AND d.id > {lastId}";
-					// Lab note: switched from COUNT(*) (INT) to COUNT_BIG(*)
-					// (BIGINT) so reader.GetInt64 doesn't throw InvalidCastException
-					// under SQL Edge (which returns INT strictly for COUNT(*));
-					// full SQL Server 2022 was tolerant via implicit driver
-					// conversion. Functionally identical at runtime.
+						WHERE d.id > {lastId}";
+					// Lab note: the count is BIGINT on purpose, which is why the CASE is
+					// wrapped in CONVERT(BIGINT, ...) rather than summed as INT. Under SQL
+					// Edge an INT-typed count makes reader.GetInt64 throw
+					// InvalidCastException; full SQL Server 2022 was tolerant via implicit
+					// driver conversion. Same reason the previous COUNT_BIG(*) was chosen
+					// over COUNT(*). Functionally identical at runtime.
 					using (SqlCommand command = new SqlCommand(sqlCount, connection))
 					using (SqlDataReader reader = command.ExecuteReader())
 					{
 						reader.Read();
 						long totalRecords = reader.GetInt64(0);
+						journaledHead = reader.GetInt64(1);
 						client.BeginJournalReplay(totalRecords);
 						reader.Close();
 					}
@@ -460,13 +528,7 @@ namespace Puppeteer.EventSourcing.DB
 					// (Phase 6 cleanup deletes LoadActionsWithExitStatus itself, the
 					// _ACTION table schema, and WriteNewActionEntry that populated it.)
 
-					string sql = includeExposeData
-						? $@"SELECT d.Id, d.OccurredAt, d.Script, d.Action, d.Arguments, ed.ExposeJson
-							FROM {base.Name} d WITH (NOLOCK)
-							LEFT JOIN ExposeData ed WITH (NOLOCK) ON d.id = ed.DiaryId
-							WHERE d.[Skip] = 0 AND d.id > {lastId}
-							{orderByClause}"
-						: $@"SELECT d.Id, d.OccurredAt, d.Script, d.Action, d.Arguments
+					string sql = $@"SELECT d.Id, d.OccurredAt, d.Script, d.Action, d.Arguments
 							FROM {base.Name} d WITH (NOLOCK)
 							WHERE d.[Skip] = 0 AND d.id > {lastId}
 							{orderByClause}";
@@ -518,14 +580,12 @@ namespace Puppeteer.EventSourcing.DB
 										// time we reach the Invocation row.
 
 										string arguments = reader.GetString(4);
-										string exposeJson = includeExposeData && !reader.IsDBNull(5) ? reader.GetString(5) : null;
 
 										var actionData = EventDataPool.RentAction();
 										actionData.EntryId = entryId;
 										actionData.OccurredAt = occurredAt;
 										actionData.ActionId = actionId;
 										actionData.Arguments = arguments;
-										actionData.ExposeData = exposeJson;
 
 										client.ReplayEvent(actionData);
 										// Lab note (paper05-lab4): the producer must NOT
@@ -540,13 +600,11 @@ namespace Puppeteer.EventSourcing.DB
 									else
 									{
 										string script = reader.GetString(2);
-										string exposeJson = includeExposeData && !reader.IsDBNull(5) ? reader.GetString(5) : null;
 
 										var scriptData = EventDataPool.RentScript();
 										scriptData.EntryId = entryId;
 										scriptData.OccurredAt = occurredAt;
 										scriptData.Script = script;
-										scriptData.ExposeData = exposeJson;
 
 										client.ReplayEvent(scriptData);
 										// See note above — Return() is deferred to the
@@ -594,17 +652,21 @@ namespace Puppeteer.EventSourcing.DB
 				Logger.Error($"RehydrateFromEvent failure on actor '{base.Name}'. type:{e.GetType()} error:{e.Message}", e);
 			}
 
-			return lastId;
+			// Close the cursor over the seats the scan filtered out. Applied on the
+			// partial-state path too: a replay that gave up halfway leaves the actor
+			// short of state, and re-issuing an id the journal already holds would put
+			// a second record under it on top of that.
+			return Int64.Max(lastId, journaledHead);
 		}
 
-		protected internal override Task<long> RehydrateFromEventAsync(long afterEntryId, bool includeExposeData = false)
+		protected internal override Task<long> RehydrateFromEventAsync(long afterEntryId)
 		{
-			return Task.FromResult(RehydrateFromEvent(afterEntryId, includeExposeData));
+			return Task.FromResult(RehydrateFromEvent(afterEntryId));
 		}
 
 		protected internal override long GetLastProcessedEntryId(int followerId)
 		{
-			string sql = $"SELECT DiaryId FROM Follower WHERE FollowerId = {followerId}";
+			string sql = $"SELECT DiaryId FROM [{FollowerTable}] WHERE FollowerId = {followerId}";
 			int result = 0;
 			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
@@ -639,9 +701,9 @@ namespace Puppeteer.EventSourcing.DB
 			{
 				string sql;
 				if (lastProcessedEntryId != 0)
-					sql = $"UPDATE Follower SET DiaryId = {lastEntryId} WHERE FollowerId = {followerId}";
+					sql = $"UPDATE [{FollowerTable}] SET DiaryId = {lastEntryId} WHERE FollowerId = {followerId}";
 				else
-					sql = $"INSERT INTO Follower (FollowerId, DiaryId, Description) VALUES ({followerId}, {lastEntryId}, '{EventJournalClient.ActorName} Follower')";
+					sql = $"INSERT INTO [{FollowerTable}] (FollowerId, DiaryId, Description) VALUES ({followerId}, {lastEntryId}, '{EventJournalClient.ActorName} Follower')";
 
 				using (SqlConnection connection = new SqlConnection(ConnectionString))
 				{
@@ -723,7 +785,7 @@ namespace Puppeteer.EventSourcing.DB
 			return result.ToString();
 		}
 
-		protected internal override async Task WriteScriptEntryAsync(long entryId, string originalScript, DateTime now, string exposeData = null)
+		protected internal override async Task WriteScriptEntryAsync(long entryId, string originalScript, DateTime now)
 		{
 			string script = originalScript;
 			bool retry;
@@ -735,20 +797,13 @@ namespace Puppeteer.EventSourcing.DB
 					try
 					{
 						await connection.OpenAsync();
-						bool hasExposeData = !string.IsNullOrWhiteSpace(exposeData);
-						string sql = hasExposeData ? sqlServerWriteScriptCommandWithExposeData : sqlServerWriteScriptCommand;
+						string sql = sqlServerWriteScriptCommand;
 
 						using (SqlCommand command = new SqlCommand(sql, connection))
 						{
 							command.Parameters.AddWithValue("@id", entryId);
 							command.Parameters.AddWithValue("@OccurredAt", now);
 							command.Parameters.AddWithValue("@script", UnEscapeSQLServer(script));
-
-							if (hasExposeData)
-							{
-								command.Parameters.AddWithValue("@DiaryId", entryId);
-								command.Parameters.AddWithValue("@ExposeJson", exposeData);
-							}
 
 							_ = await command.ExecuteNonQueryAsync();
 						}
@@ -789,7 +844,7 @@ namespace Puppeteer.EventSourcing.DB
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeScriptRecord(entryId, originalScript, now, exposeData);
+				byte[] record = EncodeScriptRecord(entryId, originalScript, now);
 				OnRecordWritten.Invoke(entryId, record);
 			}
 		}
@@ -799,7 +854,7 @@ namespace Puppeteer.EventSourcing.DB
 		// post-refactor write API is WriteScriptEntry / WriteDefineEntry /
 		// WriteInvocationEntry / WriteDefineWithFirstInvocation.
 
-		protected internal override void WriteScriptEntry(long entryId, string originalScript, DateTime now, string exposeData = null)
+		protected internal override void WriteScriptEntry(long entryId, string originalScript, DateTime now)
 		{
 			string script = originalScript;
 			bool retry;
@@ -811,8 +866,7 @@ namespace Puppeteer.EventSourcing.DB
 					try
 					{
 						connection.Open();
-						bool hasExposeData = !string.IsNullOrWhiteSpace(exposeData);
-						string sql = hasExposeData ? sqlServerWriteScriptCommandWithExposeData : sqlServerWriteScriptCommand;
+						string sql = sqlServerWriteScriptCommand;
 
 						using (SqlCommand command = new SqlCommand(sql, connection))
 						{
@@ -823,12 +877,6 @@ namespace Puppeteer.EventSourcing.DB
 							command.Parameters["@id"].Value = entryId;
 							command.Parameters["@OccurredAt"].Value = now;
 							command.Parameters["@script"].Value = UnEscapeSQLServer(script);
-
-							if (hasExposeData)
-							{
-								command.Parameters.AddWithValue("@DiaryId", entryId);
-								command.Parameters.AddWithValue("@ExposeJson", exposeData);
-							}
 
 							command.ExecuteNonQuery();
 						}
@@ -869,7 +917,7 @@ namespace Puppeteer.EventSourcing.DB
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeScriptRecord(entryId, originalScript, now, exposeData);
+				byte[] record = EncodeScriptRecord(entryId, originalScript, now);
 				OnRecordWritten.Invoke(entryId, record);
 			}
 		}
@@ -885,7 +933,7 @@ namespace Puppeteer.EventSourcing.DB
 		// _ACTION table — that is the legacy WriteNewActionEntry's job, and Phase 6
 		// drops the table entirely. Replay silently skips Define rows in Phase 3
 		// (see the discriminator update at the top of RehydrateFromEvent).
-		protected internal override void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal override void WriteDefineEntry(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			ArgumentNullException.ThrowIfNull(defineStatementText);
 
@@ -898,8 +946,7 @@ namespace Puppeteer.EventSourcing.DB
 					try
 					{
 						connection.Open();
-						bool hasExposeData = !string.IsNullOrWhiteSpace(exposeData);
-						string sql = hasExposeData ? sqlServerWriteDefineCommandWithExposeData : sqlServerWriteDefineCommand;
+						string sql = sqlServerWriteDefineCommand;
 
 						using (SqlCommand command = new SqlCommand(sql, connection))
 						{
@@ -907,12 +954,6 @@ namespace Puppeteer.EventSourcing.DB
 							command.Parameters.AddWithValue("@OccurredAt", now);
 							command.Parameters.AddWithValue("@DefineStatementText", defineStatementText);
 							command.Parameters.AddWithValue("@ActionID", actionId);
-
-							if (hasExposeData)
-							{
-								command.Parameters.AddWithValue("@DiaryId", entryId);
-								command.Parameters.AddWithValue("@ExposeJson", exposeData);
-							}
 
 							command.ExecuteNonQuery();
 						}
@@ -944,12 +985,12 @@ namespace Puppeteer.EventSourcing.DB
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeDefineRecord(actionId, defineStatementText, entryId, now, exposeData);
+				byte[] record = EncodeDefineRecord(actionId, defineStatementText, entryId, now);
 				OnRecordWritten.Invoke(entryId, record);
 			}
 		}
 
-		protected internal override async Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now, string exposeData = null)
+		protected internal override async Task WriteDefineEntryAsync(int actionId, string defineStatementText, long entryId, DateTime now)
 		{
 			ArgumentNullException.ThrowIfNull(defineStatementText);
 
@@ -962,8 +1003,7 @@ namespace Puppeteer.EventSourcing.DB
 					try
 					{
 						await connection.OpenAsync();
-						bool hasExposeData = !string.IsNullOrWhiteSpace(exposeData);
-						string sql = hasExposeData ? sqlServerWriteDefineCommandWithExposeData : sqlServerWriteDefineCommand;
+						string sql = sqlServerWriteDefineCommand;
 
 						using (SqlCommand command = new SqlCommand(sql, connection))
 						{
@@ -971,12 +1011,6 @@ namespace Puppeteer.EventSourcing.DB
 							command.Parameters.AddWithValue("@OccurredAt", now);
 							command.Parameters.AddWithValue("@DefineStatementText", defineStatementText);
 							command.Parameters.AddWithValue("@ActionID", actionId);
-
-							if (hasExposeData)
-							{
-								command.Parameters.AddWithValue("@DiaryId", entryId);
-								command.Parameters.AddWithValue("@ExposeJson", exposeData);
-							}
 
 							_ = await command.ExecuteNonQueryAsync();
 						}
@@ -1008,7 +1042,7 @@ namespace Puppeteer.EventSourcing.DB
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeDefineRecord(actionId, defineStatementText, entryId, now, exposeData);
+				byte[] record = EncodeDefineRecord(actionId, defineStatementText, entryId, now);
 				OnRecordWritten.Invoke(entryId, record);
 			}
 		}
@@ -1016,7 +1050,7 @@ namespace Puppeteer.EventSourcing.DB
 		// WriteInvocationEntry: script = NULL, action = actionId, arguments = args.
 		// Post-Phase-6 implementation (no longer delegates to the dropped
 		// WriteActionEntry).
-		protected internal override void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override void WriteInvocationEntry(int actionId, long entryId, DateTime now, string arguments)
 		{
 			ArgumentNullException.ThrowIfNull(arguments);
 
@@ -1029,8 +1063,7 @@ namespace Puppeteer.EventSourcing.DB
 					try
 					{
 						connection.Open();
-						bool hasExposeData = !string.IsNullOrWhiteSpace(exposeData);
-						string sql = hasExposeData ? sqlServerWriteInvocationCommandWithExposeData : sqlServerWriteInvocationCommand;
+						string sql = sqlServerWriteInvocationCommand;
 
 						using (SqlCommand command = new SqlCommand(sql, connection))
 						{
@@ -1038,12 +1071,6 @@ namespace Puppeteer.EventSourcing.DB
 							command.Parameters.AddWithValue("@OccurredAt", now);
 							command.Parameters.AddWithValue("@ActionID", actionId);
 							command.Parameters.AddWithValue("@Arguments", arguments);
-
-							if (hasExposeData)
-							{
-								command.Parameters.AddWithValue("@DiaryId", entryId);
-								command.Parameters.AddWithValue("@ExposeJson", exposeData);
-							}
 
 							command.ExecuteNonQuery();
 						}
@@ -1075,12 +1102,12 @@ namespace Puppeteer.EventSourcing.DB
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeInvocationRecord(actionId, entryId, now, arguments, exposeData);
+				byte[] record = EncodeInvocationRecord(actionId, entryId, now, arguments);
 				OnRecordWritten.Invoke(entryId, record);
 			}
 		}
 
-		protected internal override async Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override async Task WriteInvocationEntryAsync(int actionId, long entryId, DateTime now, string arguments)
 		{
 			ArgumentNullException.ThrowIfNull(arguments);
 
@@ -1093,8 +1120,7 @@ namespace Puppeteer.EventSourcing.DB
 					try
 					{
 						await connection.OpenAsync();
-						bool hasExposeData = !string.IsNullOrWhiteSpace(exposeData);
-						string sql = hasExposeData ? sqlServerWriteInvocationCommandWithExposeData : sqlServerWriteInvocationCommand;
+						string sql = sqlServerWriteInvocationCommand;
 
 						using (SqlCommand command = new SqlCommand(sql, connection))
 						{
@@ -1102,12 +1128,6 @@ namespace Puppeteer.EventSourcing.DB
 							command.Parameters.AddWithValue("@OccurredAt", now);
 							command.Parameters.AddWithValue("@ActionID", actionId);
 							command.Parameters.AddWithValue("@Arguments", arguments);
-
-							if (hasExposeData)
-							{
-								command.Parameters.AddWithValue("@DiaryId", entryId);
-								command.Parameters.AddWithValue("@ExposeJson", exposeData);
-							}
 
 							_ = await command.ExecuteNonQueryAsync();
 						}
@@ -1139,28 +1159,24 @@ namespace Puppeteer.EventSourcing.DB
 
 			if (OnRecordWritten != null)
 			{
-				byte[] record = EncodeInvocationRecord(actionId, entryId, now, arguments, exposeData);
+				byte[] record = EncodeInvocationRecord(actionId, entryId, now, arguments);
 				OnRecordWritten.Invoke(entryId, record);
 			}
 		}
 
-		// Phase 4 atomic write — see DiaryStorage.cs for the contract. The two INSERTs
-		// run inside a single multi-statement SqlCommand. SQL Server treats a single
-		// command's statements as a transactional unit by default with implicit
-		// transaction semantics (auto-commit per command); the two INSERTs either
-		// both succeed or both fail.
-		protected internal override void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		// Phase 4 atomic write — see DiaryStorage.cs for the contract. The INSERTs
+		// travel in one multi-statement SqlCommand, but a batch is not a unit of
+		// work under autocommit: each statement commits on its own, so a failure
+		// on the Invocation INSERT would leave the Define row behind. The batch
+		// therefore runs inside an explicit SqlTransaction that commits only after
+		// every statement succeeded and is rolled back on any failure, the same
+		// shape MarkEventsAsElidedWithCheckpoint and Distill use.
+		protected internal override void WriteDefineWithFirstInvocation(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
 			ArgumentNullException.ThrowIfNull(defineStatementText);
 			ArgumentNullException.ThrowIfNull(arguments);
 
-			bool hasExposeData = !string.IsNullOrWhiteSpace(exposeData);
-			string sql = hasExposeData
-				? $@"
-					INSERT INTO {Name} (id, occurredAt, script, action, arguments) VALUES (@DefineEntryId, @OccurredAt, @DefineStatementText, @ActionID, NULL);
-					INSERT INTO {Name} (id, occurredAt, script, action, arguments) VALUES (@InvocationEntryId, @OccurredAt, NULL, @ActionID, @Arguments);
-					INSERT INTO ExposeData (DiaryId, ExposeJson) VALUES (@InvocationEntryId, @ExposeJson);"
-				: $@"
+			string sql = $@"
 					INSERT INTO {Name} (id, occurredAt, script, action, arguments) VALUES (@DefineEntryId, @OccurredAt, @DefineStatementText, @ActionID, NULL);
 					INSERT INTO {Name} (id, occurredAt, script, action, arguments) VALUES (@InvocationEntryId, @OccurredAt, NULL, @ActionID, @Arguments);";
 
@@ -1173,21 +1189,29 @@ namespace Puppeteer.EventSourcing.DB
 					try
 					{
 						connection.Open();
-						using (SqlCommand command = new SqlCommand(sql, connection))
+						using (SqlTransaction transaction = connection.BeginTransaction())
 						{
-							command.Parameters.AddWithValue("@DefineEntryId", defineEntryId);
-							command.Parameters.AddWithValue("@InvocationEntryId", invocationEntryId);
-							command.Parameters.AddWithValue("@OccurredAt", now);
-							command.Parameters.AddWithValue("@DefineStatementText", defineStatementText);
-							command.Parameters.AddWithValue("@ActionID", actionId);
-							command.Parameters.AddWithValue("@Arguments", arguments);
-
-							if (hasExposeData)
+							try
 							{
-								command.Parameters.AddWithValue("@ExposeJson", exposeData);
-							}
+								using (SqlCommand command = new SqlCommand(sql, connection, transaction))
+								{
+									command.Parameters.AddWithValue("@DefineEntryId", defineEntryId);
+									command.Parameters.AddWithValue("@InvocationEntryId", invocationEntryId);
+									command.Parameters.AddWithValue("@OccurredAt", now);
+									command.Parameters.AddWithValue("@DefineStatementText", defineStatementText);
+									command.Parameters.AddWithValue("@ActionID", actionId);
+									command.Parameters.AddWithValue("@Arguments", arguments);
 
-							command.ExecuteNonQuery();
+									command.ExecuteNonQuery();
+								}
+
+								transaction.Commit();
+							}
+							catch
+							{
+								try { transaction.Rollback(); } catch { }
+								throw;
+							}
 						}
 					}
 					catch (SqlException e)
@@ -1217,25 +1241,19 @@ namespace Puppeteer.EventSourcing.DB
 
 			if (OnRecordWritten != null)
 			{
-				byte[] defineRecord = EncodeDefineRecord(actionId, defineStatementText, defineEntryId, now, null);
-				byte[] invocationRecord = EncodeInvocationRecord(actionId, invocationEntryId, now, arguments, exposeData);
+				byte[] defineRecord = EncodeDefineRecord(actionId, defineStatementText, defineEntryId, now);
+				byte[] invocationRecord = EncodeInvocationRecord(actionId, invocationEntryId, now, arguments);
 				OnRecordWritten.Invoke(defineEntryId, defineRecord);
 				OnRecordWritten.Invoke(invocationEntryId, invocationRecord);
 			}
 		}
 
-		protected internal override async Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments, string exposeData = null)
+		protected internal override async Task WriteDefineWithFirstInvocationAsync(int actionId, string defineStatementText, long defineEntryId, long invocationEntryId, DateTime now, string arguments)
 		{
 			ArgumentNullException.ThrowIfNull(defineStatementText);
 			ArgumentNullException.ThrowIfNull(arguments);
 
-			bool hasExposeData = !string.IsNullOrWhiteSpace(exposeData);
-			string sql = hasExposeData
-				? $@"
-					INSERT INTO {Name} (id, occurredAt, script, action, arguments) VALUES (@DefineEntryId, @OccurredAt, @DefineStatementText, @ActionID, NULL);
-					INSERT INTO {Name} (id, occurredAt, script, action, arguments) VALUES (@InvocationEntryId, @OccurredAt, NULL, @ActionID, @Arguments);
-					INSERT INTO ExposeData (DiaryId, ExposeJson) VALUES (@InvocationEntryId, @ExposeJson);"
-				: $@"
+			string sql = $@"
 					INSERT INTO {Name} (id, occurredAt, script, action, arguments) VALUES (@DefineEntryId, @OccurredAt, @DefineStatementText, @ActionID, NULL);
 					INSERT INTO {Name} (id, occurredAt, script, action, arguments) VALUES (@InvocationEntryId, @OccurredAt, NULL, @ActionID, @Arguments);";
 
@@ -1248,21 +1266,29 @@ namespace Puppeteer.EventSourcing.DB
 					try
 					{
 						await connection.OpenAsync();
-						using (SqlCommand command = new SqlCommand(sql, connection))
+						using (SqlTransaction transaction = connection.BeginTransaction())
 						{
-							command.Parameters.AddWithValue("@DefineEntryId", defineEntryId);
-							command.Parameters.AddWithValue("@InvocationEntryId", invocationEntryId);
-							command.Parameters.AddWithValue("@OccurredAt", now);
-							command.Parameters.AddWithValue("@DefineStatementText", defineStatementText);
-							command.Parameters.AddWithValue("@ActionID", actionId);
-							command.Parameters.AddWithValue("@Arguments", arguments);
-
-							if (hasExposeData)
+							try
 							{
-								command.Parameters.AddWithValue("@ExposeJson", exposeData);
-							}
+								using (SqlCommand command = new SqlCommand(sql, connection, transaction))
+								{
+									command.Parameters.AddWithValue("@DefineEntryId", defineEntryId);
+									command.Parameters.AddWithValue("@InvocationEntryId", invocationEntryId);
+									command.Parameters.AddWithValue("@OccurredAt", now);
+									command.Parameters.AddWithValue("@DefineStatementText", defineStatementText);
+									command.Parameters.AddWithValue("@ActionID", actionId);
+									command.Parameters.AddWithValue("@Arguments", arguments);
 
-							_ = await command.ExecuteNonQueryAsync();
+									_ = await command.ExecuteNonQueryAsync();
+								}
+
+								await transaction.CommitAsync();
+							}
+							catch
+							{
+								try { await transaction.RollbackAsync(); } catch { }
+								throw;
+							}
 						}
 					}
 					catch (SqlException e)
@@ -1292,8 +1318,8 @@ namespace Puppeteer.EventSourcing.DB
 
 			if (OnRecordWritten != null)
 			{
-				byte[] defineRecord = EncodeDefineRecord(actionId, defineStatementText, defineEntryId, now, null);
-				byte[] invocationRecord = EncodeInvocationRecord(actionId, invocationEntryId, now, arguments, exposeData);
+				byte[] defineRecord = EncodeDefineRecord(actionId, defineStatementText, defineEntryId, now);
+				byte[] invocationRecord = EncodeInvocationRecord(actionId, invocationEntryId, now, arguments);
 				OnRecordWritten.Invoke(defineEntryId, defineRecord);
 				OnRecordWritten.Invoke(invocationEntryId, invocationRecord);
 			}
@@ -1617,8 +1643,8 @@ namespace Puppeteer.EventSourcing.DB
 			const int DUPLICATE_UNIQUE_INDEX = 2601;
 			const int maxAttempts = 4;
 
-			string selectSql = "SELECT Id FROM Reaction WHERE ReactionHash = CONVERT(BINARY(32), HASHBYTES('SHA2_256', @FormattedReaction))";
-			string insertSql = "INSERT INTO Reaction (Reaction) OUTPUT INSERTED.Id VALUES (@FormattedReaction)";
+			string selectSql = $"SELECT Id FROM [{ReactionTable}] WHERE ReactionHash = CONVERT(BINARY(32), HASHBYTES('SHA2_256', @FormattedReaction))";
+			string insertSql = $"INSERT INTO [{ReactionTable}] (Reaction) OUTPUT INSERTED.Id VALUES (@FormattedReaction)";
 
 			for (int attempt = 1; ; attempt++)
 			{
@@ -1687,9 +1713,9 @@ namespace Puppeteer.EventSourcing.DB
 			{
 				string sql;
 				if (detected != 0)
-					sql = "UPDATE ReactionCheckpoint SET DiaryId = @DiaryId, ConfirmedDiaryId = @DiaryId WHERE ReactionId = @ReactionId AND Pattern = @Pattern";
+					sql = $"UPDATE [{ReactionCheckpointTable}] SET DiaryId = @DiaryId, ConfirmedDiaryId = @DiaryId WHERE ReactionId = @ReactionId AND Pattern = @Pattern";
 				else
-					sql = "INSERT INTO ReactionCheckpoint (ReactionId, Pattern, DiaryId, ConfirmedDiaryId) VALUES (@ReactionId, @Pattern, @DiaryId, @DiaryId)";
+					sql = $"INSERT INTO [{ReactionCheckpointTable}] (ReactionId, Pattern, DiaryId, ConfirmedDiaryId) VALUES (@ReactionId, @Pattern, @DiaryId, @DiaryId)";
 
 				using (SqlConnection connection = new SqlConnection(ConnectionString))
 				{
@@ -1720,7 +1746,7 @@ namespace Puppeteer.EventSourcing.DB
 			if (reactionId <= 0) throw new LanguageException("Reaction Id must be upper than zero");
 			if (seekLevel < 0) throw new LanguageException($"SeekLevel '{seekLevel}' must be zero or greater");
 
-			string sql = "SELECT ISNULL(DiaryId, 0), ISNULL(ConfirmedDiaryId, 0) FROM ReactionCheckpoint WHERE ReactionId = @ReactionId AND Pattern = @Pattern";
+			string sql = $"SELECT ISNULL(DiaryId, 0), ISNULL(ConfirmedDiaryId, 0) FROM [{ReactionCheckpointTable}] WHERE ReactionId = @ReactionId AND Pattern = @Pattern";
 			long detected = 0;
 			long confirmed = 0;
 
@@ -1760,7 +1786,7 @@ namespace Puppeteer.EventSourcing.DB
 		{
 			if (reactionId <= 0) throw new LanguageException("Reaction Id must be upper than zero");
 
-			string sql = "SELECT ISNULL(HighWater, 0), ISNULL(ClosedFrontier, 0) FROM ReactionFrontier WHERE ReactionId = @ReactionId";
+			string sql = $"SELECT ISNULL(HighWater, 0), ISNULL(ClosedFrontier, 0) FROM [{ReactionFrontierTable}] WHERE ReactionId = @ReactionId";
 			long highWater = 0;
 			long closedFrontier = 0;
 
@@ -1798,11 +1824,11 @@ namespace Puppeteer.EventSourcing.DB
 			if (highWater < 0) throw new LanguageException($"HighWater '{highWater}' must be zero or greater");
 			if (closedFrontier < 0) throw new LanguageException($"ClosedFrontier '{closedFrontier}' must be zero or greater");
 
-			string sql = @"
-				IF EXISTS (SELECT 1 FROM ReactionFrontier WHERE ReactionId = @ReactionId)
-					UPDATE ReactionFrontier SET HighWater = @HighWater, ClosedFrontier = @ClosedFrontier WHERE ReactionId = @ReactionId
+			string sql = $@"
+				IF EXISTS (SELECT 1 FROM [{ReactionFrontierTable}] WHERE ReactionId = @ReactionId)
+					UPDATE [{ReactionFrontierTable}] SET HighWater = @HighWater, ClosedFrontier = @ClosedFrontier WHERE ReactionId = @ReactionId
 				ELSE
-					INSERT INTO ReactionFrontier (ReactionId, HighWater, ClosedFrontier) VALUES (@ReactionId, @HighWater, @ClosedFrontier)";
+					INSERT INTO [{ReactionFrontierTable}] (ReactionId, HighWater, ClosedFrontier) VALUES (@ReactionId, @HighWater, @ClosedFrontier)";
 
 			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
@@ -1841,12 +1867,12 @@ namespace Puppeteer.EventSourcing.DB
 				if (detected != 0)
 				{
 					// Row exists: update only ConfirmedDiaryId.
-					sql = "UPDATE ReactionCheckpoint SET ConfirmedDiaryId = @ConfirmedDiaryId WHERE ReactionId = @ReactionId AND Pattern = @Pattern";
+					sql = $"UPDATE [{ReactionCheckpointTable}] SET ConfirmedDiaryId = @ConfirmedDiaryId WHERE ReactionId = @ReactionId AND Pattern = @Pattern";
 				}
 				else
 				{
 					// Row does not exist: insert both (this should NOT happen in normal use).
-					sql = "INSERT INTO ReactionCheckpoint (ReactionId, Pattern, DiaryId, ConfirmedDiaryId) VALUES (@ReactionId, @Pattern, @ConfirmedDiaryId, @ConfirmedDiaryId)";
+					sql = $"INSERT INTO [{ReactionCheckpointTable}] (ReactionId, Pattern, DiaryId, ConfirmedDiaryId) VALUES (@ReactionId, @Pattern, @ConfirmedDiaryId, @ConfirmedDiaryId)";
 				}
 
 				using (SqlConnection connection = new SqlConnection(ConnectionString))
@@ -1892,7 +1918,7 @@ namespace Puppeteer.EventSourcing.DB
 						{
 							long newEntryId = newCheckpoint.Get(seekLevel);
 
-							string checkSql = "SELECT ISNULL(DiaryId, 0) FROM ReactionCheckpoint WHERE ReactionId = @ReactionId AND Pattern = @Pattern";
+							string checkSql = $"SELECT ISNULL(DiaryId, 0) FROM [{ReactionCheckpointTable}] WHERE ReactionId = @ReactionId AND Pattern = @Pattern";
 							long currentEntryId = 0;
 
 							using (SqlCommand checkCmd = new SqlCommand(checkSql, connection, transaction))
@@ -1927,9 +1953,9 @@ namespace Puppeteer.EventSourcing.DB
 
 						foreach (long eventId in eventIds)
 						{
-							string insertElisionSql = @"
-								IF NOT EXISTS (SELECT 1 FROM EventElision WHERE DiaryId = @DiaryId)
-								INSERT INTO EventElision (DiaryId, ReactionId, Timestamp) VALUES (@DiaryId, @ReactionId, @Timestamp)";
+							string insertElisionSql = $@"
+								IF NOT EXISTS (SELECT 1 FROM [{EventElisionTable}] WHERE DiaryId = @DiaryId)
+								INSERT INTO [{EventElisionTable}] (DiaryId, ReactionId, Timestamp) VALUES (@DiaryId, @ReactionId, @Timestamp)";
 
 							using (SqlCommand insertCmd = new SqlCommand(insertElisionSql, connection, transaction))
 							{
@@ -1945,11 +1971,11 @@ namespace Puppeteer.EventSourcing.DB
 						{
 							long newDetected = newCheckpoint.Get(seekLevel);
 
-							string upsertCheckpointSql = @"
-								IF EXISTS (SELECT 1 FROM ReactionCheckpoint WHERE ReactionId = @ReactionId AND Pattern = @Pattern)
-									UPDATE ReactionCheckpoint SET DiaryId = @DiaryId WHERE ReactionId = @ReactionId AND Pattern = @Pattern
+							string upsertCheckpointSql = $@"
+								IF EXISTS (SELECT 1 FROM [{ReactionCheckpointTable}] WHERE ReactionId = @ReactionId AND Pattern = @Pattern)
+									UPDATE [{ReactionCheckpointTable}] SET DiaryId = @DiaryId WHERE ReactionId = @ReactionId AND Pattern = @Pattern
 								ELSE
-									INSERT INTO ReactionCheckpoint (ReactionId, Pattern, DiaryId, ConfirmedDiaryId) VALUES (@ReactionId, @Pattern, @DiaryId, 0)";
+									INSERT INTO [{ReactionCheckpointTable}] (ReactionId, Pattern, DiaryId, ConfirmedDiaryId) VALUES (@ReactionId, @Pattern, @DiaryId, 0)";
 
 							using (SqlCommand upsertCmd = new SqlCommand(upsertCheckpointSql, connection, transaction))
 							{
@@ -2014,10 +2040,10 @@ namespace Puppeteer.EventSourcing.DB
 
 							INSERT INTO @ToDistill
 							SELECT j.id FROM {Name} j
-							INNER JOIN EventElision e ON j.id = e.DiaryId
+							INNER JOIN [{EventElisionTable}] e ON j.id = e.DiaryId
 							WHERE j.id <> @MaxId;
 
-							DELETE FROM EventElision
+							DELETE FROM [{EventElisionTable}]
 							WHERE DiaryId IN (SELECT id FROM @ToDistill);
 
 							DELETE FROM {Name}
@@ -2053,9 +2079,8 @@ namespace Puppeteer.EventSourcing.DB
 			result.Clear();
 
 			string sql = $@"
-				SELECT d.id, d.OccurredAt, d.Script, d.Action, d.Arguments, ed.ExposeJson
+				SELECT d.id, d.OccurredAt, d.Script, d.Action, d.Arguments
 				FROM {Name} d WITH (NOLOCK)
-				LEFT JOIN ExposeData ed WITH (NOLOCK) ON d.id = ed.DiaryId
 				WHERE d.id > @afterId
 				ORDER BY d.id ASC";
 
@@ -2091,9 +2116,8 @@ namespace Puppeteer.EventSourcing.DB
 			result.Clear();
 
 			string sql = $@"
-				SELECT d.id, d.OccurredAt, d.Script, d.Action, d.Arguments, ed.ExposeJson
+				SELECT d.id, d.OccurredAt, d.Script, d.Action, d.Arguments
 				FROM {Name} d WITH (NOLOCK)
-				LEFT JOIN ExposeData ed WITH (NOLOCK) ON d.id = ed.DiaryId
 				WHERE d.id > @afterId
 				ORDER BY d.id ASC";
 
@@ -2127,7 +2151,7 @@ namespace Puppeteer.EventSourcing.DB
 			ArgumentNullException.ThrowIfNull(result);
 			result.Clear();
 
-			string sql = "SELECT Id, Reaction FROM Reaction WITH (NOLOCK) ORDER BY Id";
+			string sql = $"SELECT Id, Reaction FROM [{ReactionTable}] WITH (NOLOCK) ORDER BY Id";
 			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
@@ -2156,7 +2180,7 @@ namespace Puppeteer.EventSourcing.DB
 			ArgumentNullException.ThrowIfNull(result);
 			result.Clear();
 
-			string sql = "SELECT ReactionId, Pattern, DiaryId, ConfirmedDiaryId FROM ReactionCheckpoint WITH (NOLOCK) ORDER BY ReactionId, Pattern";
+			string sql = $"SELECT ReactionId, Pattern, DiaryId, ConfirmedDiaryId FROM [{ReactionCheckpointTable}] WITH (NOLOCK) ORDER BY ReactionId, Pattern";
 			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
@@ -2189,25 +2213,24 @@ namespace Puppeteer.EventSourcing.DB
 			string script = reader.IsDBNull(2) ? null : reader.GetString(2);
 			int? actionId = reader.IsDBNull(3) ? null : reader.GetInt32(3);
 			string arguments = reader.IsDBNull(4) ? null : reader.GetString(4);
-			string exposeData = reader.IsDBNull(5) ? null : reader.GetString(5);
 
 			if (script != null && actionId == null)
 			{
 				return new MaterializationRecord(
 					entryId, MaterializationRecordKind.Script, occurredAt,
-					script, 0, null, null, exposeData);
+					script, 0, null, null);
 			}
 			if (script != null && actionId != null)
 			{
 				return new MaterializationRecord(
 					entryId, MaterializationRecordKind.Define, occurredAt,
-					null, actionId.Value, null, script, exposeData);
+					null, actionId.Value, null, script);
 			}
 			if (script == null && actionId != null)
 			{
 				return new MaterializationRecord(
 					entryId, MaterializationRecordKind.Invocation, occurredAt,
-					null, actionId.Value, arguments, null, exposeData);
+					null, actionId.Value, arguments, null);
 			}
 
 			throw new LanguageException($"Journal row id={entryId} has inconsistent Script/Action shape (both NULL).");

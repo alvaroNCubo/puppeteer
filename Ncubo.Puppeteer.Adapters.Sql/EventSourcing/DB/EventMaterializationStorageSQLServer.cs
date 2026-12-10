@@ -1,15 +1,14 @@
-using MySql.Data.MySqlClient;
+using Microsoft.Data.SqlClient;
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Text;
 using System.Threading.Tasks;
 
 namespace Puppeteer.EventSourcing.DB
 {
-	internal class EventMaterializationStorageMySQL : EventMaterializationStorage
+	internal class EventMaterializationStorageSQLServer : EventMaterializationStorage
 	{
-		internal EventMaterializationStorageMySQL(IActorEventJournalClient eventJournalClient, string connectionString)
+		internal EventMaterializationStorageSQLServer(IActorEventJournalClient eventJournalClient, string connectionString)
 			: base(eventJournalClient, connectionString)
 		{
 			CreateTablesIfNotExist();
@@ -17,33 +16,43 @@ namespace Puppeteer.EventSourcing.DB
 
 		private void CreateTablesIfNotExist()
 		{
-			string sql = @"
-				CREATE TABLE IF NOT EXISTS EventMaterialization
-				(
-					DiaryId BIGINT NOT NULL,
-					ReactionId INT NOT NULL,
-					Destination VARCHAR(255) NOT NULL,
-					Timestamp DATETIME(3) NOT NULL,
-					PRIMARY KEY (DiaryId, Destination),
-					INDEX IX_EventMaterialization_Destination (Destination)
-				) ENGINE=InnoDB CHARSET=utf8;
+			string sql = $@"
+				IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{EventMaterializationTable}')
+				BEGIN
+					CREATE TABLE {EventMaterializationTable}
+					(
+						DiaryId BIGINT NOT NULL,
+						ReactionId INT NOT NULL,
+						Destination NVARCHAR(255) NOT NULL,
+						Timestamp DATETIME NOT NULL,
+						CONSTRAINT PK_{EventMaterializationTable} PRIMARY KEY (DiaryId, Destination)
+					);
 
-				CREATE TABLE IF NOT EXISTS EventMaterializationBuffer
-				(
-					DiaryId BIGINT NOT NULL,
-					ReactionId INT NOT NULL,
-					Destination VARCHAR(255) NOT NULL,
-					Timestamp DATETIME(3) NOT NULL,
-					INDEX IX_EventMaterializationBuffer_Destination (Destination)
-				) ENGINE=InnoDB CHARSET=utf8;
+					CREATE NONCLUSTERED INDEX IX_EventMaterialization_Destination
+					ON {EventMaterializationTable} (Destination);
+				END
+
+				IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{EventMaterializationBufferTable}')
+				BEGIN
+					CREATE TABLE {EventMaterializationBufferTable}
+					(
+						DiaryId BIGINT NOT NULL,
+						ReactionId INT NOT NULL,
+						Destination NVARCHAR(255) NOT NULL,
+						Timestamp DATETIME NOT NULL
+					);
+
+					CREATE NONCLUSTERED INDEX IX_EventMaterializationBuffer_Destination
+					ON {EventMaterializationBufferTable} (Destination);
+				END
 			";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					connection.Open();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.ExecuteNonQuery();
 					}
@@ -60,18 +69,18 @@ namespace Puppeteer.EventSourcing.DB
 			if (dairyId <= 0) throw new LanguageException($"DiaryId {dairyId} must be greater than zero.");
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 
-			string sql = "SELECT COUNT(*) FROM EventMaterialization WHERE DiaryId = @DiaryId AND Destination = @Destination";
+			string sql = $"SELECT COUNT(*) FROM {EventMaterializationTable} WITH (NOLOCK) WHERE DiaryId = @DiaryId AND Destination = @Destination";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					connection.Open();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@DiaryId", dairyId);
 						command.Parameters.AddWithValue("@Destination", destination);
-						long count = (long)command.ExecuteScalar();
+						int count = (int)command.ExecuteScalar();
 						return count > 0;
 					}
 				}
@@ -87,18 +96,18 @@ namespace Puppeteer.EventSourcing.DB
 			if (dairyId <= 0) throw new LanguageException($"DiaryId {dairyId} must be greater than zero.");
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 
-			string sql = "SELECT COUNT(*) FROM EventMaterialization WHERE DiaryId = @DiaryId AND Destination = @Destination";
+			string sql = $"SELECT COUNT(*) FROM {EventMaterializationTable} WITH (NOLOCK) WHERE DiaryId = @DiaryId AND Destination = @Destination";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					await connection.OpenAsync();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@DiaryId", dairyId);
 						command.Parameters.AddWithValue("@Destination", destination);
-						long count = (long)await command.ExecuteScalarAsync();
+						int count = (int)await command.ExecuteScalarAsync();
 						return count > 0;
 					}
 				}
@@ -116,17 +125,17 @@ namespace Puppeteer.EventSourcing.DB
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 			if (dairyIds.Length == 0) return;
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					StringBuilder sql = new StringBuilder();
-					sql.Append("DELETE FROM EventMaterializationBuffer; ");
-
-					connection.Open();
+					sql.Append($"DELETE FROM {EventMaterializationBufferTable}; ");
 
 					const int BATCH_SIZE = 1000;
 					int totalBatches = (dairyIds.Length + BATCH_SIZE - 1) / BATCH_SIZE;
+
+					connection.Open();
 
 					for (int batch = 0; batch < totalBatches; batch++)
 					{
@@ -134,7 +143,7 @@ namespace Puppeteer.EventSourcing.DB
 						int endIdx = Math.Min(startIdx + BATCH_SIZE, dairyIds.Length);
 						int batchCount = endIdx - startIdx;
 
-						sql.Append("INSERT INTO EventMaterializationBuffer (DiaryId, ReactionId, Destination, Timestamp) VALUES ");
+						sql.Append($"INSERT INTO {EventMaterializationBufferTable} (DiaryId, ReactionId, Destination, Timestamp) VALUES ");
 
 						for (int i = 0; i < batchCount; i++)
 						{
@@ -142,11 +151,11 @@ namespace Puppeteer.EventSourcing.DB
 							sql.Append($"(@DiaryId{i}, @ReactionId, @Destination, @Timestamp)");
 						}
 
-						using (MySqlCommand command = new MySqlCommand(sql.ToString(), connection))
+						using (SqlCommand command = new SqlCommand(sql.ToString(), connection))
 						{
 							command.Parameters.AddWithValue("@ReactionId", reactionId);
 							command.Parameters.AddWithValue("@Destination", destination);
-							command.Parameters.AddWithValue("@Timestamp", timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
+							command.Parameters.AddWithValue("@Timestamp", timestamp);
 
 							for (int i = 0; i < batchCount; i++)
 							{
@@ -159,17 +168,18 @@ namespace Puppeteer.EventSourcing.DB
 						sql.Clear();
 					}
 
-					// 2. Commit: move buffer -> final table. ON DUPLICATE KEY makes
-					// delivery idempotent — re-marking the same (DiaryId, Destination)
-					// produces no duplicate rows, it only refreshes the Timestamp.
-					string commitSql = @"
-						INSERT INTO EventMaterialization (DiaryId, ReactionId, Destination, Timestamp)
-						SELECT DiaryId, ReactionId, Destination, Timestamp
-						FROM EventMaterializationBuffer
-						ON DUPLICATE KEY UPDATE Timestamp = VALUES(Timestamp);
+					string commitSql = $@"
+						MERGE INTO {EventMaterializationTable} AS target
+						USING {EventMaterializationBufferTable} AS source
+						ON target.DiaryId = source.DiaryId AND target.Destination = source.Destination
+						WHEN MATCHED THEN
+							UPDATE SET Timestamp = source.Timestamp, ReactionId = source.ReactionId
+						WHEN NOT MATCHED THEN
+							INSERT (DiaryId, ReactionId, Destination, Timestamp)
+							VALUES (source.DiaryId, source.ReactionId, source.Destination, source.Timestamp);
 					";
 
-					using (MySqlCommand commitCmd = new MySqlCommand(commitSql, connection))
+					using (SqlCommand commitCmd = new SqlCommand(commitSql, connection))
 					{
 						commitCmd.ExecuteNonQuery();
 					}
@@ -188,17 +198,17 @@ namespace Puppeteer.EventSourcing.DB
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 			if (dairyIds.Length == 0) return;
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					StringBuilder sql = new StringBuilder();
-					sql.Append("DELETE FROM EventMaterializationBuffer; ");
-
-					await connection.OpenAsync();
+					sql.Append($"DELETE FROM {EventMaterializationBufferTable}; ");
 
 					const int BATCH_SIZE = 1000;
 					int totalBatches = (dairyIds.Length + BATCH_SIZE - 1) / BATCH_SIZE;
+
+					await connection.OpenAsync();
 
 					for (int batch = 0; batch < totalBatches; batch++)
 					{
@@ -206,7 +216,7 @@ namespace Puppeteer.EventSourcing.DB
 						int endIdx = Math.Min(startIdx + BATCH_SIZE, dairyIds.Length);
 						int batchCount = endIdx - startIdx;
 
-						sql.Append("INSERT INTO EventMaterializationBuffer (DiaryId, ReactionId, Destination, Timestamp) VALUES ");
+						sql.Append($"INSERT INTO {EventMaterializationBufferTable} (DiaryId, ReactionId, Destination, Timestamp) VALUES ");
 
 						for (int i = 0; i < batchCount; i++)
 						{
@@ -214,11 +224,11 @@ namespace Puppeteer.EventSourcing.DB
 							sql.Append($"(@DiaryId{i}, @ReactionId, @Destination, @Timestamp)");
 						}
 
-						using (MySqlCommand command = new MySqlCommand(sql.ToString(), connection))
+						using (SqlCommand command = new SqlCommand(sql.ToString(), connection))
 						{
 							command.Parameters.AddWithValue("@ReactionId", reactionId);
 							command.Parameters.AddWithValue("@Destination", destination);
-							command.Parameters.AddWithValue("@Timestamp", timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
+							command.Parameters.AddWithValue("@Timestamp", timestamp);
 
 							for (int i = 0; i < batchCount; i++)
 							{
@@ -231,14 +241,18 @@ namespace Puppeteer.EventSourcing.DB
 						sql.Clear();
 					}
 
-					string commitSql = @"
-						INSERT INTO EventMaterialization (DiaryId, ReactionId, Destination, Timestamp)
-						SELECT DiaryId, ReactionId, Destination, Timestamp
-						FROM EventMaterializationBuffer
-						ON DUPLICATE KEY UPDATE Timestamp = VALUES(Timestamp);
+					string commitSql = $@"
+						MERGE INTO {EventMaterializationTable} AS target
+						USING {EventMaterializationBufferTable} AS source
+						ON target.DiaryId = source.DiaryId AND target.Destination = source.Destination
+						WHEN MATCHED THEN
+							UPDATE SET Timestamp = source.Timestamp, ReactionId = source.ReactionId
+						WHEN NOT MATCHED THEN
+							INSERT (DiaryId, ReactionId, Destination, Timestamp)
+							VALUES (source.DiaryId, source.ReactionId, source.Destination, source.Timestamp);
 					";
 
-					using (MySqlCommand commitCmd = new MySqlCommand(commitSql, connection))
+					using (SqlCommand commitCmd = new SqlCommand(commitSql, connection))
 					{
 						await commitCmd.ExecuteNonQueryAsync();
 					}
@@ -257,17 +271,17 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = "SELECT DiaryId FROM EventMaterialization WHERE Destination = @Destination ORDER BY DiaryId";
+			string sql = $"SELECT DiaryId FROM {EventMaterializationTable} WITH (NOLOCK) WHERE Destination = @Destination ORDER BY DiaryId";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					connection.Open();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
-						using (MySqlDataReader reader = command.ExecuteReader())
+						using (SqlDataReader reader = command.ExecuteReader())
 						{
 							while (reader.Read())
 							{
@@ -290,17 +304,17 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = "SELECT DiaryId FROM EventMaterialization WHERE Destination = @Destination ORDER BY DiaryId";
+			string sql = $"SELECT DiaryId FROM {EventMaterializationTable} WITH (NOLOCK) WHERE Destination = @Destination ORDER BY DiaryId";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					await connection.OpenAsync();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
-						using (MySqlDataReader reader = (MySqlDataReader)await command.ExecuteReaderAsync())
+						using (SqlDataReader reader = await command.ExecuteReaderAsync())
 						{
 							while (await reader.ReadAsync())
 							{

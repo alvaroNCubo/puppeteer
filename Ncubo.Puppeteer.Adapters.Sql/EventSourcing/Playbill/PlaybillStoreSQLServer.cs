@@ -50,7 +50,7 @@ namespace Puppeteer.EventSourcing.Playbill
 					CREATE TABLE [{recordsTable}] (
 						EntryId              BIGINT        NOT NULL,
 						SchemaName           VARCHAR(64)   NOT NULL,
-						SerializedParameters VARCHAR(2000) NOT NULL,
+						SerializedParameters VARCHAR(MAX)  NOT NULL,
 						PRIMARY KEY (EntryId)
 					);
 					CREATE INDEX IX_PlaybillRecords_SchemaName ON [{recordsTable}] (SchemaName);

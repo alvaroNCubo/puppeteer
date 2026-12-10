@@ -1,0 +1,50 @@
+
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GeneratePackageOnBuild>False</GeneratePackageOnBuild>
+    <!-- Published alongside Ncubo.Puppeteer and versioned WITH it: the core no
+         longer contains these backends, so a host that persists to SQL Server or
+         MySQL installs this package. The two must move together - a core that
+         expects a registered provider paired with an adapter that registers a
+         different contract is exactly the mismatch a shared version prevents. -->
+    <IsPackable>true</IsPackable>
+    <Title>Ncubo.Puppeteer.Adapters.Sql</Title>
+    <Description>SQL Server and MySQL storage backends for Puppeteer: journal (Diary), elision, materialization, materialization checkpoints and Playbill. Keeps the database drivers OUT of the WASM-hostable core (Puppeteer / Choreography) so an actor can run where no such driver exists. A host references this assembly and calls SqlStorageAdapters.Register() during start-up.</Description>
+    <Company>NCubo Ideas</Company>
+    <Copyright>Copyright Â© 2026</Copyright>
+    <!-- Mirrors the core's assembly identity. The package version is supplied by
+         the pipeline (-p:Version) so all three packages ship as one matched set;
+         the assembly version stays pinned to the core's. -->
+    <VersionPrefix>2.0.1</VersionPrefix>
+    <AssemblyVersion>2.0.1</AssemblyVersion>
+    <PackageId>Ncubo.Puppeteer.Adapters.Sql</PackageId>
+    <Authors>NCubo Ideas</Authors>
+    <!-- The storage backends were written against the core's own naming and
+         threading idiom; they keep it verbatim across the move, so silence the
+         analyzer diagnostics that the core project also silences. -->
+    <NoWarn>$(NoWarn);VSTHRD200;VSTHRD002;VSTHRD110</NoWarn>
+  </PropertyGroup>
+
+  <!-- Deliberately NO FrameworkReference to Microsoft.AspNetCore.App, unlike the
+       sibling Ncubo.Puppeteer.Adapters. That shared framework does not exist for
+       the mobile target frameworks, and a phone hosting an actor against a real
+       database is precisely a case this adapter has to serve. The ASP.NET Core
+       concerns stay in the sibling assembly; this one carries database drivers
+       and nothing else. -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="6.0.2" />
+    <PackageReference Include="MySql.Data" Version="9.3.0" />
+    <PackageReference Include="Microsoft.VisualStudio.Threading.Analyzers" Version="16.4.43" />
+  </ItemGroup>
+
+  <!-- The backends derive from the core's internal storage abstractions
+       (DiaryStorage, PlaybillStore, EventElisionStorage, ...) and register
+       themselves through the core's internal provider registry, so the core
+       grants this assembly its internals. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Puppeteer\Puppeteer.csproj" />
+  </ItemGroup>
+
+</Project>

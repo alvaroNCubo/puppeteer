@@ -51,7 +51,7 @@ namespace Puppeteer.EventSourcing.Playbill
 				CREATE TABLE IF NOT EXISTS `{recordsTable}` (
 					EntryId              BIGINT        NOT NULL,
 					SchemaName           VARCHAR(64)   NOT NULL,
-					SerializedParameters VARCHAR(2000) NOT NULL,
+					SerializedParameters MEDIUMTEXT    NOT NULL,
 					PRIMARY KEY (EntryId),
 					INDEX IX_PlaybillRecords_SchemaName (SchemaName)
 				) ENGINE=InnoDB CHARSET=utf8mb4;";

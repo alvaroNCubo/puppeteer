@@ -1,14 +1,13 @@
-using MySql.Data.MySqlClient;
+using Microsoft.Data.SqlClient;
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Threading.Tasks;
 
 namespace Puppeteer.EventSourcing.DB
 {
-	internal class MaterializationCheckpointStorageMySQL : MaterializationCheckpointStorage
+	internal class MaterializationCheckpointStorageSQLServer : MaterializationCheckpointStorage
 	{
-		internal MaterializationCheckpointStorageMySQL(IActorEventJournalClient eventJournalClient, string connectionString)
+		internal MaterializationCheckpointStorageSQLServer(IActorEventJournalClient eventJournalClient, string connectionString)
 			: base(eventJournalClient, connectionString)
 		{
 			CreateTablesIfNotExist();
@@ -16,24 +15,27 @@ namespace Puppeteer.EventSourcing.DB
 
 		private void CreateTablesIfNotExist()
 		{
-			string sql = @"
-				CREATE TABLE IF NOT EXISTS MaterializationCheckpoint
-				(
-					Destination VARCHAR(255) NOT NULL,
-					RegisteredAtEntryId BIGINT NOT NULL,
-					LastConfirmedEntryId BIGINT NOT NULL,
-					RegisteredAt DATETIME(3) NOT NULL,
-					ConfirmedAt DATETIME(3) NOT NULL,
-					PRIMARY KEY (Destination)
-				) ENGINE=InnoDB CHARSET=utf8;
+			string sql = $@"
+				IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = '{MaterializationCheckpointTable}')
+				BEGIN
+					CREATE TABLE {MaterializationCheckpointTable}
+					(
+						Destination NVARCHAR(255) NOT NULL,
+						RegisteredAtEntryId BIGINT NOT NULL,
+						LastConfirmedEntryId BIGINT NOT NULL,
+						RegisteredAt DATETIME NOT NULL,
+						ConfirmedAt DATETIME NOT NULL,
+						CONSTRAINT PK_{MaterializationCheckpointTable} PRIMARY KEY (Destination)
+					);
+				END
 			";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					connection.Open();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.ExecuteNonQuery();
 					}
@@ -50,26 +52,34 @@ namespace Puppeteer.EventSourcing.DB
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 			if (registeredAtEntryId < 0) throw new LanguageException($"RegisteredAtEntryId {registeredAtEntryId} must be zero or greater.");
 
-			string sql = @"
-				INSERT IGNORE INTO MaterializationCheckpoint
-					(Destination, RegisteredAtEntryId, LastConfirmedEntryId, RegisteredAt, ConfirmedAt)
-				VALUES
-					(@Destination, @RegisteredAtEntryId, @LastConfirmedEntryId, @RegisteredAt, @ConfirmedAt);";
+			string sql = $@"
+				IF NOT EXISTS (SELECT 1 FROM {MaterializationCheckpointTable} WHERE Destination = @Destination)
+				BEGIN
+					INSERT INTO {MaterializationCheckpointTable}
+						(Destination, RegisteredAtEntryId, LastConfirmedEntryId, RegisteredAt, ConfirmedAt)
+					VALUES
+						(@Destination, @RegisteredAtEntryId, @LastConfirmedEntryId, @RegisteredAt, @ConfirmedAt);
+					SELECT 1;
+				END
+				ELSE
+				BEGIN
+					SELECT 0;
+				END";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					connection.Open();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
 						command.Parameters.AddWithValue("@RegisteredAtEntryId", registeredAtEntryId);
 						command.Parameters.AddWithValue("@LastConfirmedEntryId", registeredAtEntryId);
-						command.Parameters.AddWithValue("@RegisteredAt", now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-						command.Parameters.AddWithValue("@ConfirmedAt", now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-						int affected = command.ExecuteNonQuery();
-						return affected > 0;
+						command.Parameters.AddWithValue("@RegisteredAt", now);
+						command.Parameters.AddWithValue("@ConfirmedAt", now);
+						int result = (int)command.ExecuteScalar();
+						return result == 1;
 					}
 				}
 				finally
@@ -84,26 +94,34 @@ namespace Puppeteer.EventSourcing.DB
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 			if (registeredAtEntryId < 0) throw new LanguageException($"RegisteredAtEntryId {registeredAtEntryId} must be zero or greater.");
 
-			string sql = @"
-				INSERT IGNORE INTO MaterializationCheckpoint
-					(Destination, RegisteredAtEntryId, LastConfirmedEntryId, RegisteredAt, ConfirmedAt)
-				VALUES
-					(@Destination, @RegisteredAtEntryId, @LastConfirmedEntryId, @RegisteredAt, @ConfirmedAt);";
+			string sql = $@"
+				IF NOT EXISTS (SELECT 1 FROM {MaterializationCheckpointTable} WHERE Destination = @Destination)
+				BEGIN
+					INSERT INTO {MaterializationCheckpointTable}
+						(Destination, RegisteredAtEntryId, LastConfirmedEntryId, RegisteredAt, ConfirmedAt)
+					VALUES
+						(@Destination, @RegisteredAtEntryId, @LastConfirmedEntryId, @RegisteredAt, @ConfirmedAt);
+					SELECT 1;
+				END
+				ELSE
+				BEGIN
+					SELECT 0;
+				END";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					await connection.OpenAsync();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
 						command.Parameters.AddWithValue("@RegisteredAtEntryId", registeredAtEntryId);
 						command.Parameters.AddWithValue("@LastConfirmedEntryId", registeredAtEntryId);
-						command.Parameters.AddWithValue("@RegisteredAt", now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-						command.Parameters.AddWithValue("@ConfirmedAt", now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-						int affected = await command.ExecuteNonQueryAsync();
-						return affected > 0;
+						command.Parameters.AddWithValue("@RegisteredAt", now);
+						command.Parameters.AddWithValue("@ConfirmedAt", now);
+						int result = (int)await command.ExecuteScalarAsync();
+						return result == 1;
 					}
 				}
 				finally
@@ -117,14 +135,14 @@ namespace Puppeteer.EventSourcing.DB
 		{
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 
-			string sql = "DELETE FROM MaterializationCheckpoint WHERE Destination = @Destination";
+			string sql = $"DELETE FROM {MaterializationCheckpointTable} WHERE Destination = @Destination";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					connection.Open();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
 						int affected = command.ExecuteNonQuery();
@@ -142,14 +160,14 @@ namespace Puppeteer.EventSourcing.DB
 		{
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 
-			string sql = "DELETE FROM MaterializationCheckpoint WHERE Destination = @Destination";
+			string sql = $"DELETE FROM {MaterializationCheckpointTable} WHERE Destination = @Destination";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					await connection.OpenAsync();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
 						int affected = await command.ExecuteNonQueryAsync();
@@ -167,14 +185,14 @@ namespace Puppeteer.EventSourcing.DB
 		{
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 
-			string sql = "SELECT LastConfirmedEntryId FROM MaterializationCheckpoint WHERE Destination = @Destination";
+			string sql = $"SELECT LastConfirmedEntryId FROM {MaterializationCheckpointTable} WITH (NOLOCK) WHERE Destination = @Destination";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					connection.Open();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
 						object result = command.ExecuteScalar();
@@ -198,14 +216,14 @@ namespace Puppeteer.EventSourcing.DB
 		{
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 
-			string sql = "SELECT LastConfirmedEntryId FROM MaterializationCheckpoint WHERE Destination = @Destination";
+			string sql = $"SELECT LastConfirmedEntryId FROM {MaterializationCheckpointTable} WITH (NOLOCK) WHERE Destination = @Destination";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					await connection.OpenAsync();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
 						object result = await command.ExecuteScalarAsync();
@@ -228,41 +246,41 @@ namespace Puppeteer.EventSourcing.DB
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 			if (entryId < 0) throw new LanguageException($"entryId {entryId} must be zero or greater.");
 
-			// UPDATE only when it advances (Max-monotonic, idempotent). The WHERE
-			// guarantees that retries with the same entryId do not affect the row.
-			string sql = @"
-				UPDATE MaterializationCheckpoint
+			// UPDATE only when it advances (Max-monotonic, idempotent).
+			string sql = $@"
+				UPDATE {MaterializationCheckpointTable}
 				SET LastConfirmedEntryId = @EntryId, ConfirmedAt = @Now
-				WHERE Destination = @Destination AND LastConfirmedEntryId < @EntryId";
+				WHERE Destination = @Destination AND LastConfirmedEntryId < @EntryId;
+				SELECT @@ROWCOUNT;";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					connection.Open();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					int affected;
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
 						command.Parameters.AddWithValue("@EntryId", entryId);
-						command.Parameters.AddWithValue("@Now", now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-						int affected = command.ExecuteNonQuery();
-
-						if (affected > 0) return true;
-
-						// Affected = 0 → either it did not advance, or the destination does not exist.
-						// Distinguish with a separate SELECT to throw the correct error.
-						using (MySqlCommand check = new MySqlCommand(
-							"SELECT COUNT(*) FROM MaterializationCheckpoint WHERE Destination = @Destination", connection))
-						{
-							check.Parameters.AddWithValue("@Destination", destination);
-							long count = Convert.ToInt64(check.ExecuteScalar());
-							if (count == 0)
-							{
-								throw new LanguageException($"Destination '{destination}' is not registered. Register it before calling ConfirmUntil.");
-							}
-						}
-						return false;
+						command.Parameters.AddWithValue("@Now", now);
+						affected = (int)command.ExecuteScalar();
 					}
+
+					if (affected > 0) return true;
+
+					// Affected = 0 → either it did not advance, or the destination does not exist.
+					using (SqlCommand check = new SqlCommand(
+						$"SELECT COUNT(*) FROM {MaterializationCheckpointTable} WITH (NOLOCK) WHERE Destination = @Destination", connection))
+					{
+						check.Parameters.AddWithValue("@Destination", destination);
+						int count = (int)check.ExecuteScalar();
+						if (count == 0)
+						{
+							throw new LanguageException($"Destination '{destination}' is not registered. Register it before calling ConfirmUntil.");
+						}
+					}
+					return false;
 				}
 				finally
 				{
@@ -276,37 +294,39 @@ namespace Puppeteer.EventSourcing.DB
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(destination);
 			if (entryId < 0) throw new LanguageException($"entryId {entryId} must be zero or greater.");
 
-			string sql = @"
-				UPDATE MaterializationCheckpoint
+			string sql = $@"
+				UPDATE {MaterializationCheckpointTable}
 				SET LastConfirmedEntryId = @EntryId, ConfirmedAt = @Now
-				WHERE Destination = @Destination AND LastConfirmedEntryId < @EntryId";
+				WHERE Destination = @Destination AND LastConfirmedEntryId < @EntryId;
+				SELECT @@ROWCOUNT;";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					await connection.OpenAsync();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					int affected;
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
 						command.Parameters.AddWithValue("@Destination", destination);
 						command.Parameters.AddWithValue("@EntryId", entryId);
-						command.Parameters.AddWithValue("@Now", now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
-						int affected = await command.ExecuteNonQueryAsync();
-
-						if (affected > 0) return true;
-
-						using (MySqlCommand check = new MySqlCommand(
-							"SELECT COUNT(*) FROM MaterializationCheckpoint WHERE Destination = @Destination", connection))
-						{
-							check.Parameters.AddWithValue("@Destination", destination);
-							long count = Convert.ToInt64(await check.ExecuteScalarAsync());
-							if (count == 0)
-							{
-								throw new LanguageException($"Destination '{destination}' is not registered. Register it before calling ConfirmUntil.");
-							}
-						}
-						return false;
+						command.Parameters.AddWithValue("@Now", now);
+						affected = (int)await command.ExecuteScalarAsync();
 					}
+
+					if (affected > 0) return true;
+
+					using (SqlCommand check = new SqlCommand(
+						$"SELECT COUNT(*) FROM {MaterializationCheckpointTable} WITH (NOLOCK) WHERE Destination = @Destination", connection))
+					{
+						check.Parameters.AddWithValue("@Destination", destination);
+						int count = (int)await check.ExecuteScalarAsync();
+						if (count == 0)
+						{
+							throw new LanguageException($"Destination '{destination}' is not registered. Register it before calling ConfirmUntil.");
+						}
+					}
+					return false;
 				}
 				finally
 				{
@@ -321,19 +341,19 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = @"
+			string sql = $@"
 				SELECT Destination, RegisteredAtEntryId, LastConfirmedEntryId, RegisteredAt, ConfirmedAt
-				FROM MaterializationCheckpoint
+				FROM {MaterializationCheckpointTable} WITH (NOLOCK)
 				ORDER BY Destination";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					connection.Open();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
-						using (MySqlDataReader reader = command.ExecuteReader())
+						using (SqlDataReader reader = command.ExecuteReader())
 						{
 							while (reader.Read())
 							{
@@ -360,19 +380,19 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = @"
+			string sql = $@"
 				SELECT Destination, RegisteredAtEntryId, LastConfirmedEntryId, RegisteredAt, ConfirmedAt
-				FROM MaterializationCheckpoint
+				FROM {MaterializationCheckpointTable} WITH (NOLOCK)
 				ORDER BY Destination";
 
-			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			using (SqlConnection connection = new SqlConnection(ConnectionString))
 			{
 				try
 				{
 					await connection.OpenAsync();
-					using (MySqlCommand command = new MySqlCommand(sql, connection))
+					using (SqlCommand command = new SqlCommand(sql, connection))
 					{
-						using (MySqlDataReader reader = (MySqlDataReader)await command.ExecuteReaderAsync())
+						using (SqlDataReader reader = await command.ExecuteReaderAsync())
 						{
 							while (await reader.ReadAsync())
 							{

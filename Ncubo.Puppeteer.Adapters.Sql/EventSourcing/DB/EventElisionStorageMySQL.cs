@@ -17,8 +17,8 @@ namespace Puppeteer.EventSourcing.DB
 
 		private void CreateTablesIfNotExist()
 		{
-			string sql = @"
-				CREATE TABLE IF NOT EXISTS EventElision
+			string sql = $@"
+				CREATE TABLE IF NOT EXISTS {EventElisionTable}
 				(
 					DiaryId BIGINT NOT NULL,
 					ReactionId INT NOT NULL,
@@ -26,7 +26,16 @@ namespace Puppeteer.EventSourcing.DB
 					INDEX IX_EventElision_DairyId (DiaryId)
 				) ENGINE=InnoDB CHARSET=utf8;
 
-				CREATE TABLE IF NOT EXISTS EventElisionBuffer
+				CREATE TABLE IF NOT EXISTS {EventElisionLastTable}
+				(
+					ReactionId INT NOT NULL,
+					KeyHash BINARY(32) NOT NULL,
+					LastKey TEXT NOT NULL,
+					DiaryId BIGINT NOT NULL,
+					PRIMARY KEY (ReactionId, KeyHash)
+				) ENGINE=InnoDB CHARSET=utf8mb4;
+
+				CREATE TABLE IF NOT EXISTS {EventElisionBufferTable}
 				(
 					DiaryId BIGINT NOT NULL,
 					ReactionId INT NOT NULL,
@@ -56,7 +65,7 @@ namespace Puppeteer.EventSourcing.DB
 		{
 			if (dairyId <= 0) throw new LanguageException($"DiaryId {dairyId} must be greater than zero.");
 
-			string sql = "SELECT COUNT(*) FROM EventElision WHERE DiaryId = @DiaryId";
+			string sql = $"SELECT COUNT(*) FROM {EventElisionTable} WHERE DiaryId = @DiaryId";
 
 			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
 			{
@@ -81,7 +90,7 @@ namespace Puppeteer.EventSourcing.DB
 		{
 			if (dairyId <= 0) throw new LanguageException($"DiaryId {dairyId} must be greater than zero.");
 
-			string sql = "SELECT COUNT(*) FROM EventElision WHERE DiaryId = @DiaryId";
+			string sql = $"SELECT COUNT(*) FROM {EventElisionTable} WHERE DiaryId = @DiaryId";
 
 			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
 			{
@@ -102,11 +111,18 @@ namespace Puppeteer.EventSourcing.DB
 			}
 		}
 
-		protected internal override void MarkEventsAsElided(long[] dairyIds, int reactionId, DateTime timestamp)
+		protected internal override void MarkEventsAsElidedCore(long[] dairyIds, int reactionId, DateTime timestamp)
+		{
+			Elide(dairyIds, reactionId, timestamp, withinTransaction: null);
+		}
+
+		// withinTransaction runs first inside the elision's transaction and returns the ids to
+		// elide in it, so MarkSupersededByLast commits the key's last with them.
+		private void Elide(long[] dairyIds, int reactionId, DateTime timestamp, Func<MySqlConnection, MySqlTransaction, long[]> withinTransaction)
 		{
 			if (reactionId <= 0) throw new LanguageException($"ReactionId {reactionId} must be greater than zero.");
 			ArgumentNullException.ThrowIfNull(dairyIds);
-			if (dairyIds.Length == 0) return;
+			if (dairyIds.Length == 0 && withinTransaction == null) return;
 
 			string journalTable = EventJournalClient.ActorName;
 
@@ -117,8 +133,10 @@ namespace Puppeteer.EventSourcing.DB
 				{
 					try
 					{
+						if (withinTransaction != null) dairyIds = withinTransaction(connection, transaction);
+
 						// 0. Clear buffer (rollbacks would leave residue).
-						using (MySqlCommand clearCmd = new MySqlCommand("DELETE FROM EventElisionBuffer", connection, transaction))
+						using (MySqlCommand clearCmd = new MySqlCommand($"DELETE FROM {EventElisionBufferTable}", connection, transaction))
 						{
 							clearCmd.ExecuteNonQuery();
 						}
@@ -134,7 +152,7 @@ namespace Puppeteer.EventSourcing.DB
 							int endIdx = Math.Min(startIdx + BATCH_SIZE, dairyIds.Length);
 							int batchCount = endIdx - startIdx;
 
-							sql.Append("INSERT INTO EventElisionBuffer (DiaryId, ReactionId, Timestamp) VALUES ");
+							sql.Append($"INSERT INTO {EventElisionBufferTable} (DiaryId, ReactionId, Timestamp) VALUES ");
 
 							for (int i = 0; i < batchCount; i++)
 							{
@@ -164,9 +182,9 @@ namespace Puppeteer.EventSourcing.DB
 						//        column for rehydration (no LEFT JOIN). Materialize v2 /
 						//        Fase 0.5: the Skip column is the data; rehydration reads Skip = 0 without a join.
 						string commitSql = $@"
-							INSERT INTO EventElision (DiaryId, ReactionId, Timestamp)
-							SELECT DiaryId, ReactionId, Timestamp FROM EventElisionBuffer;
-							UPDATE `{journalTable}` SET Skip = 1 WHERE id IN (SELECT DiaryId FROM EventElisionBuffer);
+							INSERT INTO {EventElisionTable} (DiaryId, ReactionId, Timestamp)
+							SELECT DiaryId, ReactionId, Timestamp FROM {EventElisionBufferTable};
+							UPDATE `{journalTable}` SET Skip = 1 WHERE id IN (SELECT DiaryId FROM {EventElisionBufferTable});
 						";
 
 						using (MySqlCommand commitCmd = new MySqlCommand(commitSql, connection, transaction))
@@ -185,7 +203,133 @@ namespace Puppeteer.EventSourcing.DB
 			}
 		}
 
-		protected internal override async Task MarkEventsAsElidedAsync(long[] dairyIds, int reactionId, DateTime timestamp)
+		// A recomputable marker names few entries that are already in the journal, so it
+		// skips the staging buffer and its explicit transaction: one command carries both
+		// writes, wrapped in a single transaction so they commit together with one flush.
+		protected internal override void MarkRecomputableEventsAsElidedCore(long[] dairyIds, int reactionId, DateTime timestamp)
+		{
+			if (reactionId <= 0) throw new LanguageException($"ReactionId {reactionId} must be greater than zero.");
+			ArgumentNullException.ThrowIfNull(dairyIds);
+			if (dairyIds.Length == 0) return;
+
+			StringBuilder values = new StringBuilder();
+			StringBuilder ids = new StringBuilder();
+			for (int i = 0; i < dairyIds.Length; i++)
+			{
+				if (i > 0)
+				{
+					values.Append(", ");
+					ids.Append(", ");
+				}
+				values.Append($"(@DiaryId{i}, @ReactionId, @Timestamp)");
+				ids.Append($"@DiaryId{i}");
+			}
+
+			string sql = $@"
+				START TRANSACTION;
+				INSERT INTO {EventElisionTable} (DiaryId, ReactionId, Timestamp) VALUES {values};
+				UPDATE `{EventJournalClient.ActorName}` SET Skip = 1 WHERE id IN ({ids});
+				COMMIT;";
+
+			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			{
+				connection.Open();
+				using (MySqlCommand command = new MySqlCommand(sql, connection))
+				{
+					command.Parameters.AddWithValue("@ReactionId", reactionId);
+					command.Parameters.AddWithValue("@Timestamp", timestamp.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture));
+					for (int i = 0; i < dairyIds.Length; i++)
+					{
+						command.Parameters.AddWithValue($"@DiaryId{i}", dairyIds[i]);
+					}
+
+					try
+					{
+						command.ExecuteNonQuery();
+					}
+					catch
+					{
+						// A statement that failed leaves the transaction open on this session;
+						// it must not go back to the pool that way.
+						using (MySqlCommand rollback = new MySqlCommand("ROLLBACK;", connection))
+						{
+							rollback.ExecuteNonQuery();
+						}
+						throw;
+					}
+				}
+			}
+		}
+
+		// The key's row is read under an update lock, so two marks of one key serialize and
+		// the greater last wins whichever commits first.
+		protected internal override void MarkSupersededByLastCore(int reactionId, string key, long last, long[] superseded, DateTime timestamp)
+		{
+			ValidateSupersededByLast(reactionId, key, last, superseded);
+			byte[] keyHash = KeyHash(key);
+
+			Elide(superseded, reactionId, timestamp, (connection, transaction) =>
+			{
+				long current = 0;
+				using (MySqlCommand read = new MySqlCommand($"SELECT DiaryId FROM {EventElisionLastTable} WHERE ReactionId = @ReactionId AND KeyHash = @KeyHash FOR UPDATE", connection, transaction))
+				{
+					read.Parameters.AddWithValue("@ReactionId", reactionId);
+					read.Parameters.AddWithValue("@KeyHash", keyHash);
+					object value = read.ExecuteScalar();
+					if (value != null && value != DBNull.Value) current = Convert.ToInt64(value, CultureInfo.InvariantCulture);
+				}
+
+				var elided = new List<long>(superseded.Length + 1);
+				elided.AddRange(superseded);
+				string write = null;
+				if (current == 0)
+				{
+					write = $"INSERT INTO {EventElisionLastTable} (ReactionId, KeyHash, LastKey, DiaryId) VALUES (@ReactionId, @KeyHash, @LastKey, @DiaryId)";
+				}
+				else if (current < last)
+				{
+					write = $"UPDATE {EventElisionLastTable} SET DiaryId = @DiaryId WHERE ReactionId = @ReactionId AND KeyHash = @KeyHash";
+					elided.Add(current);
+				}
+				else if (current > last)
+				{
+					elided.Add(last);
+				}
+
+				if (write != null)
+				{
+					using (MySqlCommand command = new MySqlCommand(write, connection, transaction))
+					{
+						command.Parameters.AddWithValue("@ReactionId", reactionId);
+						command.Parameters.AddWithValue("@KeyHash", keyHash);
+						command.Parameters.AddWithValue("@LastKey", key);
+						command.Parameters.AddWithValue("@DiaryId", last);
+						command.ExecuteNonQuery();
+					}
+				}
+				return elided.ToArray();
+			});
+		}
+
+		protected internal override long ReadLast(int reactionId, string key)
+		{
+			ArgumentNullException.ThrowIfNull(key);
+			if (reactionId <= 0) throw new LanguageException($"ReactionId {reactionId} must be greater than zero.");
+
+			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
+			{
+				connection.Open();
+				using (MySqlCommand command = new MySqlCommand($"SELECT DiaryId FROM {EventElisionLastTable} WHERE ReactionId = @ReactionId AND KeyHash = @KeyHash", connection))
+				{
+					command.Parameters.AddWithValue("@ReactionId", reactionId);
+					command.Parameters.AddWithValue("@KeyHash", KeyHash(key));
+					object value = command.ExecuteScalar();
+					return value == null || value == DBNull.Value ? 0 : Convert.ToInt64(value, CultureInfo.InvariantCulture);
+				}
+			}
+		}
+
+		protected internal override async Task MarkEventsAsElidedCoreAsync(long[] dairyIds, int reactionId, DateTime timestamp)
 		{
 			if (reactionId <= 0) throw new LanguageException($"ReactionId {reactionId} must be greater than zero.");
 			ArgumentNullException.ThrowIfNull(dairyIds);
@@ -200,7 +344,7 @@ namespace Puppeteer.EventSourcing.DB
 				{
 					try
 					{
-						using (MySqlCommand clearCmd = new MySqlCommand("DELETE FROM EventElisionBuffer", connection, transaction))
+						using (MySqlCommand clearCmd = new MySqlCommand($"DELETE FROM {EventElisionBufferTable}", connection, transaction))
 						{
 							await clearCmd.ExecuteNonQueryAsync();
 						}
@@ -215,7 +359,7 @@ namespace Puppeteer.EventSourcing.DB
 							int endIdx = Math.Min(startIdx + BATCH_SIZE, dairyIds.Length);
 							int batchCount = endIdx - startIdx;
 
-							sql.Append("INSERT INTO EventElisionBuffer (DiaryId, ReactionId, Timestamp) VALUES ");
+							sql.Append($"INSERT INTO {EventElisionBufferTable} (DiaryId, ReactionId, Timestamp) VALUES ");
 
 							for (int i = 0; i < batchCount; i++)
 							{
@@ -239,9 +383,9 @@ namespace Puppeteer.EventSourcing.DB
 						}
 
 						string commitSql = $@"
-							INSERT INTO EventElision (DiaryId, ReactionId, Timestamp)
-							SELECT DiaryId, ReactionId, Timestamp FROM EventElisionBuffer;
-							UPDATE `{journalTable}` SET Skip = 1 WHERE id IN (SELECT DiaryId FROM EventElisionBuffer);
+							INSERT INTO {EventElisionTable} (DiaryId, ReactionId, Timestamp)
+							SELECT DiaryId, ReactionId, Timestamp FROM {EventElisionBufferTable};
+							UPDATE `{journalTable}` SET Skip = 1 WHERE id IN (SELECT DiaryId FROM {EventElisionBufferTable});
 						";
 
 						using (MySqlCommand commitCmd = new MySqlCommand(commitSql, connection, transaction))
@@ -267,7 +411,7 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = "SELECT DiaryId FROM EventElision WHERE ReactionId = @ReactionId ORDER BY DiaryId";
+			string sql = $"SELECT DiaryId FROM {EventElisionTable} WHERE ReactionId = @ReactionId ORDER BY DiaryId";
 
 			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
 			{
@@ -300,7 +444,7 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = "SELECT DiaryId FROM EventElision WHERE ReactionId = @ReactionId ORDER BY DiaryId";
+			string sql = $"SELECT DiaryId FROM {EventElisionTable} WHERE ReactionId = @ReactionId ORDER BY DiaryId";
 
 			using (MySqlConnection connection = new MySqlConnection(ConnectionString))
 			{
@@ -335,9 +479,9 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = @"
+			string sql = $@"
 				SELECT DiaryId
-				FROM EventElision
+				FROM {EventElisionTable}
 				WHERE DiaryId >= @FromDairyId AND DiaryId <= @ToDairyId
 			";
 
@@ -375,9 +519,9 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = @"
+			string sql = $@"
 				SELECT DiaryId
-				FROM EventElision
+				FROM {EventElisionTable}
 				WHERE DiaryId >= @FromDairyId AND DiaryId <= @ToDairyId
 			";
 
@@ -418,9 +562,9 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = @"
+			string sql = $@"
 				SELECT DiaryId, ReactionId, Timestamp
-				FROM EventElision
+				FROM {EventElisionTable}
 				WHERE DiaryId >= @FromDairyId AND DiaryId <= @ToDairyId
 				ORDER BY Timestamp, DiaryId";
 
@@ -461,9 +605,9 @@ namespace Puppeteer.EventSourcing.DB
 
 			result.Clear();
 
-			string sql = @"
+			string sql = $@"
 				SELECT DiaryId, ReactionId, Timestamp
-				FROM EventElision
+				FROM {EventElisionTable}
 				WHERE DiaryId >= @FromDairyId AND DiaryId <= @ToDairyId
 				ORDER BY Timestamp, DiaryId";
 

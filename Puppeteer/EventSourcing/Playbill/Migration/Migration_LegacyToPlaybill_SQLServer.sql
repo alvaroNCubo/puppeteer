@@ -32,7 +32,7 @@ BEGIN
     CREATE TABLE [<ActorName>_PlaybillRecords] (
         EntryId               BIGINT         NOT NULL,
         SchemaName            VARCHAR(64)    NOT NULL,
-        SerializedParameters  VARCHAR(2000)  NOT NULL,
+        SerializedParameters  VARCHAR(MAX)   NOT NULL,
         CONSTRAINT [PK_<ActorName>_PlaybillRecords] PRIMARY KEY (EntryId)
     );
     CREATE INDEX IX_PlaybillRecords_SchemaName ON [<ActorName>_PlaybillRecords] (SchemaName);
