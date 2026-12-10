@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GeneratePackageOnBuild>False</GeneratePackageOnBuild>
+    <!-- Published alongside Ncubo.Puppeteer and versioned WITH it, like the
+         other adapters. A package of its own so a host that does not speak Kafka
+         carries no broker client. The client version below is a floor: a host
+         may pin a newer Confluent.Kafka in its own project. -->
+    <IsPackable>true</IsPackable>
+    <Title>Ncubo.Puppeteer.Adapters.Kafka</Title>
+    <Description>Kafka binding of the Choreography message broker seam (Confluent.Kafka): a partition is a lane addressed by actor identity, an offset is stored only once its handler returned, and an orderly stop commits and closes for red-black handovers. Speaks the Kafka protocol, so it runs against Apache Kafka or a Kafka-compatible broker such as Redpanda.</Description>
+    <Company>NCubo Ideas</Company>
+    <Copyright>Copyright Â© 2026</Copyright>
+    <VersionPrefix>2.0.1</VersionPrefix>
+    <AssemblyVersion>2.0.1</AssemblyVersion>
+    <PackageId>Ncubo.Puppeteer.Adapters.Kafka</PackageId>
+    <Authors>NCubo Ideas</Authors>
+    <GenerateDocumentationFile>False</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);VSTHRD200;VSTHRD002;VSTHRD110</NoWarn>
+  </PropertyGroup>
+
+  <!-- Same shape as the sibling adapters: Choreography.dll ships inside the
+       Ncubo.Puppeteer package, so the project reference must not become a
+       package dependency at pack time. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Puppeteer\Puppeteer.csproj" />
+    <ProjectReference Include="..\Choreography\Choreography.csproj" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Confluent.Kafka" Version="2.6.1" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GeneratePackageOnBuild>False</GeneratePackageOnBuild>
+    <!-- The iroh binding is a raw C FFI surface: opaque structs, pointers and
+         blocking calls. The managed wrappers in Transport/Iroh are the only
+         place in the whole repository where unsafe code is allowed to appear,
+         and this project is the only one that carries a native dependency. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Published alongside Ncubo.Puppeteer and versioned WITH it, like the
+         other adapters. It is a separate package from
+         Ncubo.Puppeteer.Adapters.Sockets on purpose: that adapter is managed
+         code only, so a host that does not want a native binary never pulls one
+         in by installing it. -->
+    <IsPackable>true</IsPackable>
+    <Title>Ncubo.Puppeteer.Adapters.Iroh</Title>
+    <Description>Iroh (QUIC, hole-punching, relay-assisted) transport for the Choreography StageManager. Dials a Stage by its public key through the iroh network instead of by IP and port. Carries the native iroh binding, which is why it lives apart from the managed-only networking adapter.</Description>
+    <Company>NCubo Ideas</Company>
+    <Copyright>Copyright Â© 2026</Copyright>
+    <VersionPrefix>2.0.1</VersionPrefix>
+    <AssemblyVersion>2.0.1</AssemblyVersion>
+    <PackageId>Ncubo.Puppeteer.Adapters.Iroh</PackageId>
+    <Authors>NCubo Ideas</Authors>
+    <GenerateDocumentationFile>False</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);VSTHRD200;VSTHRD002;VSTHRD110</NoWarn>
+  </PropertyGroup>
+
+  <!-- Unofficial csbindgen binding over the official iroh-c-ffi. The package
+       pulls the per-platform native assets (N0.IrohNet.NativeAssets.*) in as
+       dependencies; nothing else in this repository may reference it, and the
+       dependency-guard fixtures in UnitTestPuppeteer assert exactly that. -->
+  <ItemGroup>
+    <PackageReference Include="N0.IrohNet" Version="0.101.13" />
+  </ItemGroup>
+
+  <!-- Same shape as the sibling adapters: Choreography.dll ships inside the
+       Ncubo.Puppeteer package, so the project reference must not become a
+       package dependency at pack time. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Puppeteer\Puppeteer.csproj" />
+    <ProjectReference Include="..\Choreography\Choreography.csproj" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

@@ -9,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Choreography.Input;
 using Puppeteer;
 
 namespace Choreography.Transport.Brokered
@@ -102,7 +103,7 @@ namespace Choreography.Transport.Brokered
 			return Task.CompletedTask;
 		}
 
-		public IDisposable Subscribe(string topic, Action<BrokerRecord> onRecord)
+		public IInputSubscription Subscribe(string topic, Action<BrokerRecord> onRecord)
 		{
 			ArgumentException.ThrowIfNullOrWhiteSpace(topic);
 			ArgumentNullException.ThrowIfNull(onRecord);
@@ -168,7 +169,9 @@ namespace Choreography.Transport.Brokered
 			hub?.Dispose();
 		}
 
-		private sealed class Subscription : IDisposable
+		// The hub keeps no position for a subscriber, so there is nothing to confirm:
+		// stopping is unsubscribing.
+		private sealed class Subscription : IInputSubscription
 		{
 			private readonly LoopbackBroker owner;
 			private readonly string topic;
@@ -181,6 +184,8 @@ namespace Choreography.Transport.Brokered
 				this.topic = topic;
 				this.handler = handler;
 			}
+
+			public void Stop() => Dispose();
 
 			public void Dispose()
 			{

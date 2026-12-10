@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Choreography.Ensemble;
 using Puppeteer.Tell;
 
 namespace Choreography.Transport.Brokered
@@ -17,7 +18,7 @@ namespace Choreography.Transport.Brokered
 	//     serialized payload. The transport route is never on the wire.
 	//   * It subscribes (lazily, per destination topic) to "<topic>.acks" and,
 	//     when the receiver reports success there, invokes the registered ack
-	//     handler so the origin journals `tell ack '<id>' from <Addressee>(<id>)`.
+	//     handler so the origin journals `delivered '<id>' to <Addressee>(<id>)`.
 	//   * A failure record on the ack topic — or a produce that faults — invokes the
 	//     registered failure handler so the origin journals the LOGICAL non-delivery
 	//     verdict (`unacknowledged by <Addressee>`). This transport's WitnessName is
@@ -54,6 +55,10 @@ namespace Choreography.Transport.Brokered
 
 		private bool disposed;
 
+		// Placement is not an argument here: it is declared per topic in the binding
+		// table (TellBindingTable.Bind(addressee, topic, lanes)), because one transport
+		// carries several roles over several topics and each laned topic folds the
+		// address space of ITS hearer.
 		public BrokerTellTransport(IMessageBroker broker, TellBindingTable bindings, string witnessName = null, ITellPayloadCodec payloadCodec = null)
 		{
 			this.broker = broker ?? throw new ArgumentNullException(nameof(broker));
@@ -73,6 +78,21 @@ namespace Choreography.Transport.Brokered
 			cancellationToken.ThrowIfCancellationRequested();
 
 			string topic = bindings.Resolve(envelope.Addressee, envelope.MessageName);
+			// Placement is resolved before anything is marked in flight: a sentence the
+			// deployment cannot place (wrong arity, wrong type, no instance on a laned
+			// topic) fails here, loudly, exactly as an unbound addressee does.
+			bool laned = bindings.TryGetLanes(topic, out LaneMap lanes);
+			Lane lane = Lane.Unassigned;
+			string recordKey;
+			if (laned)
+			{
+				recordKey = PlaceOnLane(envelope, topic, lanes, out lane);
+			}
+			else
+			{
+				RequireNoCoordinates(envelope, topic);
+				recordKey = envelope.AddresseeInstanceId;
+			}
 			EnsureAckSubscription(topic);
 
 			Dictionary<string, string> headers = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -82,6 +102,7 @@ namespace Choreography.Transport.Brokered
 				[BrokerTellWire.HeaderMessage] = envelope.MessageName,
 				[BrokerTellWire.HeaderAddressee] = envelope.Addressee,
 				[BrokerTellWire.HeaderAddresseeInstance] = envelope.AddresseeInstanceId,
+				[BrokerTellWire.HeaderAddresseeKey] = recordKey,
 				[BrokerTellWire.HeaderCheck] = envelope.Check,
 				[BrokerTellWire.HeaderReaction] = envelope.ReactionName,
 				[BrokerTellWire.HeaderCausalEvent] = envelope.CausalEventId
@@ -117,14 +138,89 @@ namespace Choreography.Transport.Brokered
 			string body = codec.Encode(envelope.Values);
 
 			// Key by the addressee instance so all tells to one instance keep their
-			// relative order on a partition.
-			return broker
-				.ProduceAsync(topic, envelope.AddresseeInstanceId, headers, body, cancellationToken)
+			// relative order on one ordered channel. On a laned topic the key is the
+			// hearer's canonical actor key and the channel is NAMED rather than derived
+			// by the medium from that key: the consuming side has to be able to predict
+			// it, and only a declared function is predictable from another process.
+			Task produce = laned
+				? ((ILanedBroker)broker).ProduceToLaneAsync(topic, lane, recordKey, headers, body, cancellationToken)
+				: broker.ProduceAsync(topic, recordKey, headers, body, cancellationToken);
+
+			return produce
 				.ContinueWith(
 					t => OnProduceCompleted(t, envelope),
 					CancellationToken.None,
 					TaskContinuationOptions.ExecuteSynchronously,
 					TaskScheduler.Default);
+		}
+
+		// The sentence names its hearer in the hearer's own coordinates
+		// (`to Role(a, b)`); the sender never encodes them. Here, where deployment
+		// knows the hearer's Formation (the lane map folds over it), they become the
+		// hearer's canonical key — the same key its ensemble mints for that address —
+		// and the key decides the lane. The instance header keeps the sender's own
+		// rendering, which is what the ack echoes: the transport normalises to
+		// RESOLVE, never to ANSWER.
+		//
+		// The coordinates are always coordinates, never a key already encoded by
+		// someone: a key handed in as one string would be encoded again and name a
+		// different actor.
+		private string PlaceOnLane(TellEnvelope envelope, string topic, LaneMap lanes, out Lane lane)
+		{
+			if (broker is not ILanedBroker)
+				throw new InvalidOperationException(
+					$"Topic '{topic}' is bound with a lane map, but {broker.GetType().Name} offers no lanes. Placement cannot be declared on a medium that has nowhere to place.");
+
+			IReadOnlyList<object> coordinates = CoordinatesOf(envelope);
+			if (coordinates.Count == 0)
+				throw new InvalidOperationException(
+					$"Tell '{envelope.MessageName}' to {envelope.Addressee} names no instance, but topic '{topic}' is laned "
+					+ $"({lanes.Affinity.Description}): a laned topic carries a tell on the lane of the actor it addresses. "
+					+ $"Name the actor in the hearer's coordinates: `tell {envelope.MessageName} to {envelope.Addressee}(...)`.");
+
+			Formation formation = lanes.Affinity.Formation;
+			object[] values = new object[coordinates.Count];
+			for (int i = 0; i < values.Length; i++) values[i] = coordinates[i];
+
+			string key;
+			try
+			{
+				key = formation.KeyOf(values);
+			}
+			catch (Exception ex) when (ex is InvalidOperationException || ex is ArgumentException)
+			{
+				throw new InvalidOperationException(
+					$"Tell '{envelope.MessageName}' to {envelope.Addressee}({envelope.AddresseeInstanceId}) cannot be placed on topic '{topic}': "
+					+ $"the hearer's formation is {formation.Name} (arity {formation.Arity}, lanes {lanes.Affinity.Description}) "
+					+ $"and the sentence names {values.Length} coordinate(s). {ex.Message}", ex);
+			}
+
+			lane = lanes.LaneOf(key);
+			return key;
+		}
+
+		// A sentence that names its hearer by several coordinates needs a formation to
+		// turn them into a key, and only a laned binding declares one. Carrying the
+		// sender's rendering instead would hand the hearer an address it cannot read.
+		private static void RequireNoCoordinates(TellEnvelope envelope, string topic)
+		{
+			IReadOnlyList<object> coordinates = envelope.AddresseeCoordinates;
+			if (coordinates == null || coordinates.Count <= 1) return;
+			throw new InvalidOperationException(
+				$"Tell '{envelope.MessageName}' to {envelope.Addressee}({envelope.AddresseeInstanceId}) names {coordinates.Count} coordinates, "
+				+ $"but topic '{topic}' is bound without a lane map, so no formation is declared to resolve them to the hearer's key. "
+				+ $"Bind {envelope.Addressee} with TellBindingTable.Bind(addressee, topic, lanes).");
+		}
+
+		// The hearer's coordinates as the sentence named them. An envelope built
+		// outside the DSL may carry only the instance id; that is one coordinate.
+		private static IReadOnlyList<object> CoordinatesOf(TellEnvelope envelope)
+		{
+			if (envelope.AddresseeCoordinates != null && envelope.AddresseeCoordinates.Count > 0)
+				return envelope.AddresseeCoordinates;
+			if (!string.IsNullOrEmpty(envelope.AddresseeInstanceId))
+				return new object[] { envelope.AddresseeInstanceId };
+			return Array.Empty<object>();
 		}
 
 		private void OnProduceCompleted(Task produce, TellEnvelope envelope)

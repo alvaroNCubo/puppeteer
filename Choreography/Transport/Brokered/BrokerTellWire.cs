@@ -22,6 +22,12 @@ namespace Choreography.Transport.Brokered
 		internal const string HeaderMessage = "puppeteer-message";
 		internal const string HeaderAddressee = "puppeteer-addressee";
 		internal const string HeaderAddresseeInstance = "puppeteer-addressee-instance";
+		// The key the record was produced under: the hearer's canonical actor key when
+		// the topic is laned (resolved from the sentence's coordinates through the
+		// hearer's Formation), else the addressee instance as the sender rendered it.
+		// The instance header above is what the ack echoes back; this one is what the
+		// receiving side routes by.
+		internal const string HeaderAddresseeKey = "puppeteer-addressee-key";
 		internal const string HeaderCheck = "puppeteer-check";
 		internal const string HeaderReaction = "puppeteer-reaction";
 		internal const string HeaderCausalEvent = "puppeteer-causal-event";

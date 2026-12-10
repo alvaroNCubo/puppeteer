@@ -60,21 +60,32 @@ namespace Choreography.Input
 	//     medium.
 	//
 	// An actor is animated by a MERGE of input sources reduced into ONE serial
-	// command flow. The serial reducer is the Dispatch work queue: each source is
-	// wired with Dispatch.ConsumeFrom(source, routing); several ConsumeFrom calls
-	// are the merge. Start is the framework's to call (Dispatch calls it when the
-	// source is bound); a host does not call Start itself.
+	// command flow. The serial reducer is the Dispatch: each source is wired with
+	// Dispatch.ConsumeFrom(source, routing); several ConsumeFrom calls are the merge.
+	// Start is the framework's to call (Dispatch calls it when the source is bound);
+	// a host does not call Start itself.
 	//
 	// Contract:
-	//   * Start binds the callback and begins delivery. It returns an IDisposable
-	//     whose Dispose stops delivery (unsubscribes the medium). Start may be called
-	//     once per source instance; a second call throws.
+	//   * Start binds the callback and begins delivery, and returns the subscription
+	//     that stops it (see IInputSubscription). Start may be called once per source
+	//     instance; a second call throws.
 	//   * onSignal MUST be invoked for every message the medium delivers from the
 	//     subscription point onward. A late-bound source over a retained log replays
 	//     the backlog (mirrors the brokers' retained-log behaviour).
-	//   * onSignal runs on the medium's delivery thread. The reducer (Dispatch)
-	//     enqueues and returns; the source must not assume the command has run when
-	//     onSignal returns.
+	//   * onSignal runs on the medium's delivery thread, and the reducer (Dispatch)
+	//     applies the command ON that thread: when onSignal returns, the signal has
+	//     been applied, refused, or dropped by the routing -- never left pending. A
+	//     source therefore delivers its next signal only after the previous one is
+	//     done, which is what keeps a source's order; it must not deliver two signals
+	//     of the same ordered stream concurrently.
+	//   * SETTLING. A signal for which onSignal RETURNED is done with: the source may
+	//     let its medium forget it (advance a committed position, acknowledge it).
+	//     A signal for which onSignal THREW is not: the actor could not take it (it
+	//     was not alive, or its Dispatch is gone), and a medium that can offer it
+	//     again must. A handler's own failure does not throw out of onSignal -- the
+	//     message was handled, badly, and offering it again would only fail again --
+	//     so it settles like any other. A medium with no memory settles nothing: what
+	//     it delivered, it has already forgotten.
 	public interface IInputSource
 	{
 		// A stable label for telemetry/tracing (e.g. the topic name). Never the
@@ -82,8 +93,29 @@ namespace Choreography.Input
 		// transport's WitnessName on the Tell side.
 		string SourceName { get; }
 
-		// Begin delivering signals to onSignal. The returned token stops delivery
-		// when disposed. Idempotent Dispose.
-		IDisposable Start(Action<InputSignal> onSignal);
+		// Begin delivering signals to onSignal.
+		IInputSubscription Start(Action<InputSignal> onSignal);
+	}
+
+	// A bound source, and the two ways of letting it go.
+	//
+	// Stop is the ORDERLY way, the one a red-black handover takes: take no further
+	// signal from the medium, let the one being applied finish, and have the medium
+	// remember exactly what was settled -- so that whoever binds next resumes after
+	// the last message applied, neither re-applying nor skipping one. It THROWS when
+	// the medium could not confirm that position: proceeding with the handover would
+	// hand the successor an older position, and the successor would re-apply what
+	// was already applied. Calling Stop again retries the confirmation.
+	//
+	// Dispose is the way a process ends without that confirmation. It releases the
+	// medium without promising anything about the position; on a medium that
+	// remembers, whatever was settled but not yet confirmed is offered again to the
+	// next subscriber -- the same as a crash: at least once, never lost.
+	//
+	// On a medium with no memory the two are the same: there is no position to
+	// confirm, and both simply unsubscribe.
+	public interface IInputSubscription : IDisposable
+	{
+		void Stop();
 	}
 }

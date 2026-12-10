@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <GeneratePackageOnBuild>False</GeneratePackageOnBuild>
+    <!-- Published alongside Ncubo.Puppeteer and versioned WITH it, like the
+         other adapters. Managed code only (MQTTnet + BouncyCastle), so it runs
+         wherever the networking adapter does, phones included; it is a package
+         of its own so a host that does not speak MQTT carries no broker client. -->
+    <IsPackable>true</IsPackable>
+    <Title>Ncubo.Puppeteer.Adapters.Mqtt</Title>
+    <Description>MQTT 5 transport for the Choreography StageManager and tell bus: store-and-forward through a broker with persistent sessions, so a Stage that was down receives what its peers sent meanwhile and resumes its channels without a new handshake. Frames are encrypted end to end between Stages; the broker forwards ciphertext.</Description>
+    <Company>NCubo Ideas</Company>
+    <Copyright>Copyright Â© 2026</Copyright>
+    <VersionPrefix>2.0.1</VersionPrefix>
+    <AssemblyVersion>2.0.1</AssemblyVersion>
+    <PackageId>Ncubo.Puppeteer.Adapters.Mqtt</PackageId>
+    <Authors>NCubo Ideas</Authors>
+    <GenerateDocumentationFile>False</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);VSTHRD200;VSTHRD002;VSTHRD110</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- MQTT 5 client. Managed, targets net8.0, consumed from net10.0. -->
+    <PackageReference Include="MQTTnet" Version="5.2.0.1603" />
+    <!-- X25519 agreement and ChaCha20-Poly1305 for the end-to-end channel
+         cipher: the same managed crypto the networking adapter already uses. -->
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+
+  <!-- Same shape as the sibling adapters: Choreography.dll ships inside the
+       Ncubo.Puppeteer package, so the project reference must not become a
+       package dependency at pack time. -->
+  <ItemGroup>
+    <ProjectReference Include="..\Puppeteer\Puppeteer.csproj" />
+    <ProjectReference Include="..\Choreography\Choreography.csproj" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

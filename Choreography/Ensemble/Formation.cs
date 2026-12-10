@@ -242,6 +242,104 @@ namespace Choreography.Ensemble
 		internal static string Segment(bool value) => value ? "True" : "False";
 		internal static string Segment(Enum value) => Enum.GetName(value.GetType(), value) ?? Enum.Format(value.GetType(), value, "D");
 
+		// The canonical key of the actor at a complete address, built from TYPED
+		// coordinates. It is how a producer outside the ensemble names an actor: a
+		// record keyed with it folds onto the same lane, and is selected as the same
+		// actor, as ensemble.Index[...]...Actor (or .Tree[...].Actor) would be.
+		//
+		//   Flat, Graph   one string id
+		//   NCube         one value per dimension, in declaration order
+		//   Tree          one or more path levels (string, int, bool, enum)
+		//
+		// Every coordinate passes the gates the addressing handles apply — arity, the
+		// declared type of its axis, and a DateTime axis's Granularity — through the
+		// same CanonicalSegment they use, so a key the ensemble would never mint
+		// cannot be built here either. There is deliberately no public way to hand in
+		// segments that are already text: that skips every gate, and a mis-rendered
+		// segment ("2026-11-5", "007", a time of day on a Day axis) keys a different
+		// actor, with a journal of its own, without any error.
+		public string KeyOf(params object[] coordinates)
+		{
+			ArgumentNullException.ThrowIfNull(coordinates);
+			switch (Shape)
+			{
+				case AddressingShape.FixedArity:
+					ValidateArity(coordinates.Length);
+					break;
+				case AddressingShape.Hierarchical:
+					if (coordinates.Length == 0)
+						throw new InvalidOperationException($"A {Name} key names at least one level; the root is not an actor.");
+					break;
+				default:
+					if (coordinates.Length != 1)
+						throw new InvalidOperationException(
+							$"A {Name} vertex is keyed by one id, but the address supplied {coordinates.Length} coordinate(s).");
+					break;
+			}
+
+			string[] segments = new string[coordinates.Length];
+			for (int i = 0; i < coordinates.Length; i++)
+			{
+				if (coordinates[i] == null)
+					throw new ArgumentNullException(nameof(coordinates), $"Coordinate {i} is null; an address has no null coordinate.");
+				segments[i] = CanonicalSegment(i, coordinates[i]);
+			}
+
+			string key = Encode(segments);
+			if (string.IsNullOrWhiteSpace(key))
+				throw new ArgumentException($"A {Name} id must be non-empty; an actor key is never blank.", nameof(coordinates));
+			return key;
+		}
+
+		// The canonical text form of ONE coordinate at `position`, under this
+		// formation's rules. It is the single place a typed value becomes a key
+		// segment: the Index and Node handles and KeyOf all go through it, so a key
+		// built outside the ensemble cannot drift from the key the ensemble mints.
+		internal string CanonicalSegment(int position, object value)
+		{
+			ArgumentNullException.ThrowIfNull(value);
+			switch (Shape)
+			{
+				case AddressingShape.FixedArity:
+					// The declared type gates the value first; only identity-safe types
+					// can be declared, so every value that passes has a form below.
+					ValidateAxisType(position, value.GetType());
+					return value switch
+					{
+						DateTime date => CanonicalizeDate(position, date),
+						string text => text,
+						int number => Segment(number),
+						bool flag => Segment(flag),
+						Enum member => Segment(member),
+						_ => throw new InvalidOperationException(
+							$"Dimension '{dimensionNames[position]}' has no canonical form for {value.GetType().Name}.")
+					};
+
+				case AddressingShape.Hierarchical:
+					// A tree has no declared schema: a level is coerced, not type-checked.
+					// DateTime is absent on purpose — a bucket is declared only on an NCube
+					// dimension, so a tree descends by pre-bucketed parts.
+					return value switch
+					{
+						string text when !string.IsNullOrWhiteSpace(text) => text,
+						string _ => throw new ArgumentException($"A {Name} level must be non-empty (level {position}).", nameof(value)),
+						int number => Segment(number),
+						bool flag => Segment(flag),
+						Enum member => Segment(member),
+						_ => throw new InvalidOperationException(
+							$"A {Name} level is a string, int, bool or enum, but level {position} is {value.GetType().Name}. " +
+							"A DateTime has no bucket outside an NCube dimension; descend by pre-bucketed parts instead.")
+					};
+
+				default:
+					if (position != 0)
+						throw new InvalidOperationException($"A {Name} vertex is keyed by one id; there is no coordinate at position {position}.");
+					if (value is string id) return id;
+					throw new InvalidOperationException(
+						$"A {Name} vertex id is a string, but the address supplied {value.GetType().Name}.");
+			}
+		}
+
 		// Validate a DateTime coordinate against its declared granularity and return
 		// its canonical bucket label. The caller (the Index handle) has already
 		// validated that `position` is a DateTime axis, so a Granularity is present.
@@ -339,6 +437,25 @@ namespace Choreography.Ensemble
 				throw new InvalidOperationException(
 					$"{Name} formation has arity {Arity}; there is no dimension at position {position}.");
 		}
+
+		// The declared position of a named axis, or -1 when this formation has no
+		// such dimension. Names compare case-insensitively, matching the duplicate
+		// check at declaration. Read by a projection (Affinity) that keeps a SUBSET
+		// of the axes: the subset is declared by NAME, but resolved to positions once
+		// so the projection never re-reads a name per key.
+		internal int PositionOf(string dimensionName)
+		{
+			for (int i = 0; i < dimensionNames.Length; i++)
+			{
+				if (string.Equals(dimensionNames[i], dimensionName, StringComparison.OrdinalIgnoreCase))
+					return i;
+			}
+			return -1;
+		}
+
+		// The declared name of an axis, for a projection that has to say which axes
+		// it keeps. Diagnostics only.
+		internal string NameAt(int position) => dimensionNames[position];
 
 		private static string EncodeLengthPrefixed(IReadOnlyList<string> segments)
 		{

@@ -20,6 +20,10 @@ namespace Choreography.Ensemble
         // collapses to the one canonical key that keys `performers`. Flat leaves
         // GetOrCreate(string)/ConsumeFrom exactly as they were.
         private readonly Formation formation;
+        // Which lanes of the medium this instance animates (null = all of them).
+        // Operational, not identity-bearing: see the LaneMap header on the two
+        // tables that must not be confused.
+        private LaneOwnership laneOwnership;
         // Consume seam (ensemble-level routing): the handlers prototype gives
         // every performer its Dispatch vocabulary at birth; the per-performer
         // Dispatch instances live here so a routed signal reaches the right
@@ -28,7 +32,7 @@ namespace Choreography.Ensemble
         private Action<DispatchOptions> dispatchOptionsPrototype;
         private readonly ConcurrentDictionary<string, Dispatch.Dispatch> dispatchers = new(StringComparer.OrdinalIgnoreCase);
         private readonly object dispatchCreationLock = new();
-        private readonly ConcurrentBag<IDisposable> consumeSubscriptions = new();
+        private readonly ConcurrentBag<IInputSubscription> consumeSubscriptions = new();
         private IOutputFormatter formatterPrototype;  // null = default JsonFormatter
         // Push channel (Paper 9 / OutputTarget): the sink + optional push
         // formatter, cascaded to V2 performers like Formatter. null = pull-only.
@@ -44,6 +48,12 @@ namespace Choreography.Ensemble
         // Performance in the ensemble receives the same impl but stores it in its
         // own ActorHandler.
         private IPuppeteerLogger loggerPrototype;
+        // Observers of every failed perform of the ensemble. Each V2 performer is wired
+        // once, at birth, to RelayExecutionFailed, which reads the observers current at the
+        // time of the failure: an observer added later reaches every performer, with no
+        // window between a performer's creation and its subscription.
+        private Action<PerformError, Exception> executionFailedObservers;
+        private readonly object executionFailedLock = new();
 
         public EnsemblePerformance(Func<string, T> factory)
             : this(factory, Formation.Flat)
@@ -137,6 +147,31 @@ namespace Choreography.Ensemble
             return this;
         }
 
+        // Declare the share of a laned medium this instance animates. Every
+        // ConsumeFrom then verifies, AFTER the actor altitude has been resolved,
+        // that the actor really folds into a lane this instance owns; a record for
+        // anyone else is dropped rather than acted on.
+        //
+        // The check belongs HERE and not in the source, even though the source is
+        // what narrowed the medium. A source sits BELOW the ActorSelector, so all it
+        // could verify is the record key — correct only while the key IS the actor
+        // segment (ActorSelectors.ByKey). A host that injects a selector reading a
+        // header would have the source checking a key that is not the actor's. The
+        // fold is defined over the ACTOR key, so the verification waits until the
+        // selector has produced one.
+        //
+        // It is a second line, not the first: the lanes bound in the source already
+        // keep other instances' records away. This catches the case that narrowing
+        // cannot — a producer that placed a record on the wrong lane — where the
+        // failure is otherwise invisible, because acting on it would silently animate
+        // an actor another instance believes it owns.
+        public EnsemblePerformance<T> Owns(LaneOwnership ownership)
+        {
+            ArgumentNullException.ThrowIfNull(ownership);
+            this.laneOwnership = ownership;
+            return this;
+        }
+
         // Consume FROM an input source through the two routing facets: the
         // selector picks the performer (actor altitude), the routing shapes the
         // command (verb altitude). Null at either altitude DROPS the signal —
@@ -156,7 +191,7 @@ namespace Choreography.Ensemble
                 throw new InvalidOperationException(
                     "DispatchHandlers must be configured before ConsumeFrom: the ensemble needs the Dispatch vocabulary to animate the performers it routes to.");
 
-            IDisposable subscription = source.Start(signal =>
+            IInputSubscription subscription = source.Start(signal =>
             {
                 // Actor altitude: which performer does this signal animate?
                 string actorId;
@@ -172,6 +207,39 @@ namespace Choreography.Ensemble
                     return;
                 }
                 if (string.IsNullOrWhiteSpace(actorId)) return;   // selector dropped it
+
+                // Lane altitude: is this actor mine to animate? Asked only once the
+                // actor segment exists, because the fold is defined over the actor
+                // key (see Owns).
+                //
+                // A record that fails the check is dropped by RETURNING, which settles
+                // it (see IInputSource), loudly. That is deliberate. It sits on a lane
+                // its owner does not read, so offering it again could never deliver it
+                // to the right instance; it would only be refused again, forever, and
+                // hold every record behind it on this lane. The fault is the producer's
+                // placement, and the log is where it surfaces.
+                LaneOwnership ownership = laneOwnership;
+                if (ownership != null)
+                {
+                    try
+                    {
+                        if (!ownership.Animates(actorId))
+                        {
+                            DispatchTracer.Instance.OnHandlerFailed(
+                                $"lane-ownership[{source.SourceName}]",
+                                new InvalidOperationException(
+                                    $"Record for '{actorId}' arrived on a lane this instance does not own (its lane is {ownership.Map.LaneOf(actorId)}). Dropped: animating it would double-run an actor another instance owns."));
+                            return;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        // A key the formation never minted has no lane. Drop this one
+                        // signal loudly rather than tear down the source.
+                        DispatchTracer.Instance.OnHandlerFailed($"lane-ownership[{source.SourceName}]", ex);
+                        return;
+                    }
+                }
 
                 // Verb altitude: same facet a single actor consumes through.
                 DispatchCommand? command;
@@ -191,19 +259,51 @@ namespace Choreography.Ensemble
                 {
                     T performer = GetOrCreate(actorId);
                     Dispatch.Dispatch dispatch = EnsureDispatch(actorId, performer);
-                    dispatch.Receive(cmd.MessageId, cmd.RawMessage);
+                    // Throws only when the medium must offer the signal again: the
+                    // performer is not alive, or its Dispatch is gone. Everything else
+                    // returns, and so settles (see IInputSource).
+                    dispatch.ReceiveFromSource(cmd.MessageId, cmd.RawMessage, traceContext: null);
                 }
                 catch (ObjectDisposedException ex)
                 {
-                    // Evicted between lookup and receive: drop; on a real broker the
-                    // record stays redeliverable and the next delivery recreates the
-                    // performer. (The eviction in-flight guard refines this window.)
+                    // Evicted between lookup and receive. Rethrown, not swallowed: the
+                    // signal was NOT applied, so it must stay unsettled for the medium to
+                    // offer again, and the next delivery recreates the performer.
                     DispatchTracer.Instance.OnHandlerFailed($"ensemble-consume[{source.SourceName}]", ex);
+                    throw;
                 }
             });
 
             consumeSubscriptions.Add(subscription);
             return this;
+        }
+
+        // Let every bound source go in the orderly way a red-black handover needs: no
+        // further signal is taken, the one being applied finishes, and each medium
+        // confirms its position after the last signal applied. Throws when a medium
+        // could not confirm it -- the handover must not proceed, since the successor
+        // would resume from an older position -- and may be called again to retry.
+        public void StopConsuming()
+        {
+            List<Exception> failures = null;
+            foreach (IInputSubscription subscription in consumeSubscriptions)
+            {
+                try
+                {
+                    subscription.Stop();
+                }
+                catch (Exception ex)
+                {
+                    (failures ??= new List<Exception>()).Add(ex);
+                }
+            }
+
+            if (failures != null)
+                throw new InvalidOperationException(
+                    $"{failures.Count} input source(s) of the ensemble could not confirm their position. Do not complete " +
+                    "the handover: the successor would resume from an older position and apply again what this node " +
+                    "already applied. Call StopConsuming again to retry.",
+                    new AggregateException(failures));
         }
 
         // ByKey overload: on a partitioned medium the partition key already IS
@@ -261,6 +361,42 @@ namespace Choreography.Ensemble
             return this;
         }
 
+        // Observes every failed perform of the ensemble: the performers that already exist
+        // and every performer created afterwards, including one re-created after an
+        // eviction. V2 performers only: V1 has no ExecutionFailed.
+        public EnsemblePerformance<T> OnExecutionFailed(Action<PerformError, Exception> observer)
+        {
+            if (observer == null) throw new ArgumentNullException(nameof(observer));
+
+            lock (executionFailedLock)
+            {
+                executionFailedObservers += observer;
+            }
+            return this;
+        }
+
+        // Every observer hears the failure even when an earlier one throws; the first
+        // observer failure is rethrown afterwards for the actor to log.
+        private void RelayExecutionFailed(PerformError error, Exception failure)
+        {
+            Action<PerformError, Exception> observers = System.Threading.Volatile.Read(ref executionFailedObservers);
+            if (observers == null) return;
+
+            Exception firstObserverFailure = null;
+            foreach (Action<PerformError, Exception> observer in observers.GetInvocationList())
+            {
+                try
+                {
+                    observer(error, failure);
+                }
+                catch (Exception observerFailure)
+                {
+                    firstObserverFailure ??= observerFailure;
+                }
+            }
+            if (firstObserverFailure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstObserverFailure);
+        }
+
         public T GetOrCreate(string id)
         {
             if (string.IsNullOrWhiteSpace(id))
@@ -306,6 +442,10 @@ namespace Choreography.Ensemble
                 if (loggerPrototype != null)
                 {
                     perf.Logger(loggerPrototype);
+                }
+                if (perf is PerformanceV2 v2Failures)
+                {
+                    v2Failures.Actor.ExecutionFailed += RelayExecutionFailed;
                 }
                 return perf;
             });
@@ -415,12 +555,12 @@ namespace Choreography.Ensemble
             }
 
             // Validate the value's type against the declared type of THIS axis
-            // (the addressing analog of UserParameter<T>), then append its
-            // canonical text segment.
-            private Index AppendTyped(Type valueType, string canonicalSegment)
+            // (the addressing analog of UserParameter<T>) and append its canonical
+            // text segment. Formation.CanonicalSegment is shared with KeyOf, so a key
+            // a producer builds outside the ensemble is this one, byte for byte.
+            private Index AppendTyped(object segment)
             {
-                formation.ValidateAxisType(segments.Length, valueType);
-                return Append(canonicalSegment);
+                return Append(formation.CanonicalSegment(segments.Length, segment));
             }
 
             // One overload per identity-safe addressing type (no double/decimal: a
@@ -429,25 +569,11 @@ namespace Choreography.Ensemble
             // segment reads like a journaled argument. DateTime is the exception: it
             // has no default form — it is bucketed by the axis's declared Granularity
             // (CanonicalizeDate), so every instant in a bucket keys the same actor.
-            public Index this[string segment] => AppendTyped(typeof(string), segment ?? throw new ArgumentNullException(nameof(segment)));
-            public Index this[int segment] => AppendTyped(typeof(int), Formation.Segment(segment));
-            public Index this[bool segment] => AppendTyped(typeof(bool), Formation.Segment(segment));
-            public Index this[DateTime segment]
-            {
-                get
-                {
-                    formation.ValidateAxisType(segments.Length, typeof(DateTime));
-                    return Append(formation.CanonicalizeDate(segments.Length, segment));
-                }
-            }
-            public Index this[Enum segment]
-            {
-                get
-                {
-                    if (segment == null) throw new ArgumentNullException(nameof(segment));
-                    return AppendTyped(segment.GetType(), Formation.Segment(segment));
-                }
-            }
+            public Index this[string segment] => AppendTyped(segment ?? throw new ArgumentNullException(nameof(segment)));
+            public Index this[int segment] => AppendTyped(segment);
+            public Index this[bool segment] => AppendTyped(segment);
+            public Index this[DateTime segment] => AppendTyped(segment);
+            public Index this[Enum segment] => AppendTyped(segment ?? throw new ArgumentNullException(nameof(segment)));
 
             // Leave the current axis free: the address becomes a slice, resolved
             // with .Actors. No value, so only the axis's existence is checked.
@@ -608,9 +734,9 @@ namespace Choreography.Ensemble
             // declared on an NCube dimension, and a full-precision instant is not a
             // safe identity — descend a tree by pre-bucketed parts instead
             // (e.g. [2026][4][18], or .Child("2026-04-18")).
-            public Node this[int segment] => AppendRaw(Formation.Segment(segment));
-            public Node this[bool segment] => AppendRaw(Formation.Segment(segment));
-            public Node this[Enum segment] => AppendRaw(Formation.Segment(segment ?? throw new ArgumentNullException(nameof(segment))));
+            public Node this[int segment] => AppendRaw(formation.CanonicalSegment(segments.Length, segment));
+            public Node this[bool segment] => AppendRaw(formation.CanonicalSegment(segments.Length, segment));
+            public Node this[Enum segment] => AppendRaw(formation.CanonicalSegment(segments.Length, segment ?? throw new ArgumentNullException(nameof(segment))));
 
             // One level up. The root (empty path) has no parent; the parent of a
             // top-level node IS the root — a valid position for listing .Children,
@@ -883,7 +1009,7 @@ namespace Choreography.Ensemble
         // (each Performance.Dispose drains and disposes its own Dispatch).
         public void Dispose()
         {
-            foreach (IDisposable subscription in consumeSubscriptions)
+            foreach (IInputSubscription subscription in consumeSubscriptions)
             {
                 try { subscription.Dispose(); } catch { }
             }

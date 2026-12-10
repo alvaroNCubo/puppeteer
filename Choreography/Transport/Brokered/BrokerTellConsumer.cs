@@ -23,14 +23,20 @@ namespace Choreography.Transport.Brokered
 		// so the sender's and receiver's work share ONE distributed trace. Null when
 		// the sender injected none (tracing off). Never journaled.
 		string TraceParent = null,
-		string TraceState = null);
+		string TraceState = null,
+		// The key the tell was produced under. On a laned topic it is the hearer's
+		// canonical actor key, resolved from the sentence's coordinates through the
+		// hearer's Formation, so a receiving ensemble routes with GetOrCreate(key)
+		// and lands on the actor its own Index would address. Otherwise it is the
+		// addressee instance as the sender rendered it. Null for a role-only tell.
+		string AddresseeKey = null);
 
 	// Receiver (B) side of a broker tell conversation: consumes the tell topic
-	// through an IInputSource, hands each tell to the host's handler, and — only
-	// after the handler reports the receiver command committed (returns true) —
-	// emits an ack to "<topic>.acks" so the origin can close the loop. This is the
-	// automation of the hand-written drain-and-ack bridge the early Tell tests
-	// carried inline.
+	// through an IInputSource, acks each tell on "<topic>.acks" as soon as it is
+	// HEARD, so the origin can close the loop, and then hands it to the host's
+	// handler. The ack says the utterance arrived, never that the hearer applied it
+	// (see Handle). This is the automation of the hand-written drain-and-ack bridge
+	// the early Tell tests carried inline.
 	//
 	// Reconciled with the input seam: the receiver no longer calls
 	// IMessageBroker.Subscribe directly — it reads from an IInputSource (the same
@@ -42,12 +48,19 @@ namespace Choreography.Transport.Brokered
 	// acking, not for consuming.
 	//
 	// The handler is the host's: it maps the message (by topic, or its own tag) to
-	// the command it already holds, applies the carried arguments to that command's
-	// shape (reusing the Parameters pool — e.g. via WithParameters), and returns
-	// true once the command has committed. Returning false / throwing leaves the
-	// record unacked for redelivery (the receiver's own Check guards a double-apply).
+	// the command it already holds and applies the carried arguments to that
+	// command's shape (reusing the Parameters pool — e.g. via WithParameters).
 	//
-	// Start may be called once; a second call throws.
+	// Two acknowledgements, to two parties, and they must not be confused. The ack
+	// to the ORIGIN is "it arrived", sent before the handler runs. The settlement
+	// with the MEDIUM happens after the handler returns (the input seam settles a
+	// signal once its callback returned), so on a medium that remembers a position
+	// a receiver that dies while applying a tell is offered it again -- the origin
+	// already heard it arrived and will not resend it; the medium is what keeps it.
+	// The receiver's own Check guards the double-apply such a redelivery can cause.
+	//
+	// Start may be called once; a second call throws. Stop lets the medium go in
+	// the orderly way a handover needs (see IInputSubscription.Stop).
 	public sealed class BrokerTellConsumer : IDisposable
 	{
 		private readonly IMessageBroker broker;
@@ -60,8 +73,14 @@ namespace Choreography.Transport.Brokered
 		// BrokerTellTransport encoded with, so the payload round-trips A -> B.
 		// Defaults to today's behaviour (the wire value is the arguments verbatim).
 		private readonly ITellPayloadCodec codec;
+
+		// The instance this receiver is, within its role. A role's topic is shared by
+		// every instance listening as that role, so a receiver that names its instance
+		// takes only the tells addressed to it. Null: the receiver is the whole role and
+		// takes every tell on the topic.
+		private readonly string addresseeInstance;
 		private readonly object startLock = new object();
-		private IDisposable subscription;
+		private IInputSubscription subscription;
 		private bool disposed;
 
 		// Convenience binding to a broker topic: the receiver draws from a
@@ -74,6 +93,15 @@ namespace Choreography.Transport.Brokered
 			this.logger = logger;
 			this.source = new BrokerInputSource(broker, topic);
 			this.codec = payloadCodec ?? DefaultTellPayloadCodec.Instance;
+		}
+
+		// Binding of one instance of a role: same topic as the role, filtered to the
+		// tells whose addressee instance is this one.
+		internal BrokerTellConsumer(IMessageBroker broker, string topic, string addresseeInstance, IPuppeteerLogger logger)
+			: this(broker, topic, logger)
+		{
+			ArgumentException.ThrowIfNullOrWhiteSpace(addresseeInstance);
+			this.addresseeInstance = addresseeInstance;
 		}
 
 		// Explicit-seam binding: consume from any IInputSource, ack onto the given
@@ -89,10 +117,10 @@ namespace Choreography.Transport.Brokered
 			this.codec = payloadCodec ?? DefaultTellPayloadCodec.Instance;
 		}
 
-		// Register the host's receiver. The handler applies the tell's arguments to
-		// the command it owns and returns true when that command has committed (the
-		// signal to ack the origin).
-		public void OnReceive(Func<ReceivedTell, bool> handle)
+		// Register the host's receiver. What it does with the tell -- apply it, refuse
+		// it at a check, throw -- is the hearer's business alone and never reaches the
+		// origin, so the handler reports nothing back.
+		public void OnReceive(Action<ReceivedTell> handle)
 		{
 			ArgumentNullException.ThrowIfNull(handle);
 			if (disposed) throw new ObjectDisposedException(nameof(BrokerTellConsumer));
@@ -104,25 +132,42 @@ namespace Choreography.Transport.Brokered
 			}
 		}
 
-		private void Handle(InputSignal signal, Func<ReceivedTell, bool> handle)
+		// The acknowledgement says the utterance ARRIVED, not that the hearer applied it.
+		// A `tell` is a directed assertive: the sender reports something it lived, and an
+		// assertive is satisfied by being HEARD. Whether the hearer then applies it,
+		// refuses it at its own check, or throws, belongs to the hearer and its journal --
+		// tying the origin's commitment to it made the sender's record hostage to another
+		// actor's domain rules, and left an utterance the hearer merely declined pending
+		// forever, indistinguishable from one that never arrived.
+		//
+		// So the ack goes first and unconditionally. What the origin still learns is the
+		// other half: a transport that could NOT deliver reports it, which is the one
+		// thing the origin can act on.
+		private void Handle(InputSignal signal, Action<ReceivedTell> handle)
 		{
 			if (!IsTell(signal)) return;
 			ReceivedTell received = ToReceived(signal);
 
-			bool committed;
-			try
+			// A tell addressed to another instance of the role is not this receiver's:
+			// it is neither acknowledged (the ack says the addressee heard it) nor applied.
+			if (!IsAddressedHere(received))
 			{
-				committed = handle(received);
-			}
-			catch (Exception ex)
-			{
-				// Leave the record unacked: the origin stays pending and a real
-				// broker redelivers. The receiver's own Check guards a double-apply.
-				logger?.Error($"[BrokerTellConsumer] handler threw for tell '{received.Id}' on '{source.SourceName}'; not acking", ex);
+				logger?.Debug($"[BrokerTellConsumer] tell '{received.Id}' on '{source.SourceName}' is addressed to instance '{received.AddresseeInstanceId}', not '{addresseeInstance}'; ignored.");
 				return;
 			}
 
-			if (committed) Ack(received);
+			Ack(received);
+
+			try
+			{
+				handle(received);
+			}
+			catch (Exception ex)
+			{
+				// The hearer's failure is the hearer's. It is reported here because this is
+				// where it surfaces, and goes no further.
+				logger?.Error($"[BrokerTellConsumer] handler threw for tell '{received.Id}' on '{source.SourceName}'", ex);
+			}
 		}
 
 		private void Ack(ReceivedTell received)
@@ -149,6 +194,12 @@ namespace Choreography.Transport.Brokered
 			}
 		}
 
+		private bool IsAddressedHere(ReceivedTell received)
+		{
+			if (addresseeInstance == null) return true;
+			return string.Equals(received.AddresseeInstanceId, addresseeInstance, StringComparison.Ordinal);
+		}
+
 		private static bool IsTell(InputSignal signal)
 		{
 			return signal.Headers != null
@@ -167,12 +218,25 @@ namespace Choreography.Transport.Brokered
 				Arguments: codec.Decode(signal.Value),
 				Check: Header(h, BrokerTellWire.HeaderCheck),
 				TraceParent: Header(h, BrokerTellWire.HeaderTraceParent),
-				TraceState: Header(h, BrokerTellWire.HeaderTraceState));
+				TraceState: Header(h, BrokerTellWire.HeaderTraceState),
+				AddresseeKey: Header(h, BrokerTellWire.HeaderAddresseeKey) ?? signal.Key);
 		}
 
 		private static string Header(IReadOnlyDictionary<string, string> headers, string key)
 		{
 			return headers != null && headers.TryGetValue(key, out string value) ? value : null;
+		}
+
+		// Let the medium go in the orderly way: no further tell is taken, the one being
+		// handled finishes, and the medium confirms the position. Throws when it
+		// cannot confirm it, so a handover can stop rather than hand the successor an
+		// older position; call again to retry.
+		public void Stop()
+		{
+			if (disposed) throw new ObjectDisposedException(nameof(BrokerTellConsumer));
+			IInputSubscription bound;
+			lock (startLock) { bound = subscription; }
+			bound?.Stop();
 		}
 
 		public void Dispose()
