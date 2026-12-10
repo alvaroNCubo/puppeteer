@@ -4,7 +4,7 @@ namespace Puppeteer.Tell
 	// receiver (B) reported processing. B does not know that the tell primitive exists —
 	// it emits a normal event through its endpoint, and the transport maps it to the
 	// return channel toward A. A ingests it as the sentence
-	// `tell ack '<id>' from <Addressee>('<instanceId>')` in A's journal — a thing A
+	// `delivered '<id>' to <Addressee>('<instanceId>')` in A's journal — a thing A
 	// can truthfully say ("the addressee acknowledged my utterance <id>").
 	public readonly record struct AckEnvelope(
 		string Id,

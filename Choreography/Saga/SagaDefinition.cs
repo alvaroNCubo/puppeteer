@@ -14,15 +14,12 @@ namespace Choreography.Saga
         internal List<SagaStep> Steps { get; } = new();
         internal Dispatch.Dispatch Dispatch { get; }
         internal SagaStepJournal StepJournal { get; }
-        internal KeyLock KeyLock { get; }
 
-        internal SagaDefinition(string name, Dispatch.Dispatch dispatch,
-            SagaStepJournal stepJournal, KeyLock keyLock)
+        internal SagaDefinition(string name, Dispatch.Dispatch dispatch, SagaStepJournal stepJournal)
         {
             Name = name ?? throw new ArgumentNullException(nameof(name));
             Dispatch = dispatch ?? throw new ArgumentNullException(nameof(dispatch));
             StepJournal = stepJournal ?? throw new ArgumentNullException(nameof(stepJournal));
-            KeyLock = keyLock ?? throw new ArgumentNullException(nameof(keyLock));
         }
 
         public SagaEventBuilder<TMessage> On<TMessage>(Func<TMessage, string> instanceKeySelector)
@@ -49,14 +46,7 @@ namespace Choreography.Saga
             ArgumentNullException.ThrowIfNullOrWhiteSpace(stepName);
             ArgumentNullException.ThrowIfNull(handler);
 
-            var step = new SagaStep(stepName, TMessage.TypeId);
-            saga.Steps.Add(step);
-
-            var sagaHandler = new SagaSyncHandler<TMessage>(
-                saga, stepName, instanceKeySelector, handler);
-            saga.Dispatch.RegisterHandler(TMessage.TypeId, sagaHandler);
-
-            return saga;
+            return Register(stepName, (actor, msg, ct) => handler(actor, msg));
         }
 
         public SagaDefinition Task(string stepName, Func<ActorV2, TMessage, Task> handler)
@@ -64,14 +54,9 @@ namespace Choreography.Saga
             ArgumentNullException.ThrowIfNullOrWhiteSpace(stepName);
             ArgumentNullException.ThrowIfNull(handler);
 
-            var step = new SagaStep(stepName, TMessage.TypeId);
-            saga.Steps.Add(step);
-
-            var sagaHandler = new SagaAsyncHandler<TMessage>(
-                saga, stepName, instanceKeySelector, handler);
-            saga.Dispatch.RegisterHandler(TMessage.TypeId, sagaHandler);
-
-            return saga;
+            bool refuseIfIncomplete = saga.Dispatch.RefusesIncompleteAsyncHandlers;
+            return Register(stepName, (actor, msg, ct) =>
+                HandlerCompletion.Bring(handler(actor, msg), $"{saga.Name}.{stepName}", refuseIfIncomplete));
         }
 
         public SagaDefinition Task(string stepName, Func<ActorV2, TMessage, CancellationToken, Task> handler)
@@ -79,13 +64,15 @@ namespace Choreography.Saga
             ArgumentNullException.ThrowIfNullOrWhiteSpace(stepName);
             ArgumentNullException.ThrowIfNull(handler);
 
-            var step = new SagaStep(stepName, TMessage.TypeId);
-            saga.Steps.Add(step);
+            bool refuseIfIncomplete = saga.Dispatch.RefusesIncompleteAsyncHandlers;
+            return Register(stepName, (actor, msg, ct) =>
+                HandlerCompletion.Bring(handler(actor, msg, ct), $"{saga.Name}.{stepName}", refuseIfIncomplete));
+        }
 
-            var sagaHandler = new SagaAsyncCancellableHandler<TMessage>(
-                saga, stepName, instanceKeySelector, handler);
-            saga.Dispatch.RegisterHandler(TMessage.TypeId, sagaHandler);
-
+        private SagaDefinition Register(string stepName, Action<ActorV2, TMessage, CancellationToken> body)
+        {
+            saga.Steps.Add(new SagaStep(stepName, TMessage.TypeId));
+            saga.Dispatch.RegisterHandler(TMessage.TypeId, new SagaStepHandler<TMessage>(saga, stepName, instanceKeySelector, body));
             return saga;
         }
     }
@@ -102,21 +89,31 @@ namespace Choreography.Saga
         }
     }
 
-    internal sealed class SagaSyncHandler<TMessage> : IDispatchHandler
+    // One step of a saga, run as a Dispatch handler. Steps of the same instance never
+    // overlap, and no lock is needed to make that true: the Dispatch applies one message
+    // at a time, so a step runs to completion -- journaled as completed or failed --
+    // before the next message is even taken. The step journal is therefore consulted
+    // once, before the body, and marked once, after it.
+    //
+    // Every body shape (sync, async, async with cancellation) arrives here as one
+    // synchronous delegate. An asynchronous body is brought to completion through
+    // HandlerCompletion, so a saga step obeys the same rule as any other asynchronous
+    // handler on a runtime without worker threads.
+    internal sealed class SagaStepHandler<TMessage> : IDispatchHandler
         where TMessage : IDispatchMessage
     {
         private readonly SagaDefinition saga;
         private readonly string stepName;
         private readonly Func<TMessage, string> instanceKeySelector;
-        private readonly Action<ActorV2, TMessage> handler;
+        private readonly Action<ActorV2, TMessage, CancellationToken> body;
 
-        internal SagaSyncHandler(SagaDefinition saga, string stepName,
-            Func<TMessage, string> instanceKeySelector, Action<ActorV2, TMessage> handler)
+        internal SagaStepHandler(SagaDefinition saga, string stepName,
+            Func<TMessage, string> instanceKeySelector, Action<ActorV2, TMessage, CancellationToken> body)
         {
             this.saga = saga;
             this.stepName = stepName;
             this.instanceKeySelector = instanceKeySelector;
-            this.handler = handler;
+            this.body = body;
         }
 
         public string HandlerName => $"{saga.Name}.{stepName}";
@@ -132,140 +129,18 @@ namespace Choreography.Saga
                 return;
             }
 
-            using (SagaTracer.Instance.Idle.WaitingForKeyLock.Begin($"saga={saga.Name} key={instanceKey}"))
-            using (saga.KeyLock.AcquireAsync(instanceKey, ct).GetAwaiter().GetResult())
+            using var span = SagaTracer.Instance.StartStepSpan(saga.Name, stepName, instanceKey);
+            try
             {
-                if (saga.StepJournal.StepAlreadyCompleted(saga.Name, instanceKey, stepName))
-                {
-                    SagaTracer.Instance.OnStepSkippedByIdempotency(saga.Name, stepName, instanceKey);
-                    return;
-                }
-
-                using var span = SagaTracer.Instance.StartStepSpan(saga.Name, stepName, instanceKey);
-                try
-                {
-                    handler(actor, msg);
-                    saga.StepJournal.MarkStepCompleted(saga.Name, instanceKey, stepName);
-                    span.SetOutcome(FlowOutcome.Success);
-                }
-                catch (Exception ex)
-                {
-                    span.SetOutcome(FlowOutcome.Failure);
-                    SagaTracer.Instance.OnStepFailed(saga.Name, stepName, instanceKey, ex);
-                    throw;
-                }
+                body(actor, msg, ct);
+                saga.StepJournal.MarkStepCompleted(saga.Name, instanceKey, stepName);
+                span.SetOutcome(FlowOutcome.Success);
             }
-        }
-    }
-
-    internal sealed class SagaAsyncHandler<TMessage> : IDispatchHandler
-        where TMessage : IDispatchMessage
-    {
-        private readonly SagaDefinition saga;
-        private readonly string stepName;
-        private readonly Func<TMessage, string> instanceKeySelector;
-        private readonly Func<ActorV2, TMessage, Task> handler;
-
-        internal SagaAsyncHandler(SagaDefinition saga, string stepName,
-            Func<TMessage, string> instanceKeySelector, Func<ActorV2, TMessage, Task> handler)
-        {
-            this.saga = saga;
-            this.stepName = stepName;
-            this.instanceKeySelector = instanceKeySelector;
-            this.handler = handler;
-        }
-
-        public string HandlerName => $"{saga.Name}.{stepName}";
-
-        public void Execute(ActorV2 actor, string rawMessage, CancellationToken ct)
-        {
-            var msg = (TMessage)TMessage.Deserialize(rawMessage);
-            var instanceKey = instanceKeySelector(msg);
-
-            if (saga.StepJournal.StepAlreadyCompleted(saga.Name, instanceKey, stepName))
+            catch (Exception ex)
             {
-                SagaTracer.Instance.OnStepSkippedByIdempotency(saga.Name, stepName, instanceKey);
-                return;
-            }
-
-            using (SagaTracer.Instance.Idle.WaitingForKeyLock.Begin($"saga={saga.Name} key={instanceKey}"))
-            using (saga.KeyLock.AcquireAsync(instanceKey, ct).GetAwaiter().GetResult())
-            {
-                if (saga.StepJournal.StepAlreadyCompleted(saga.Name, instanceKey, stepName))
-                {
-                    SagaTracer.Instance.OnStepSkippedByIdempotency(saga.Name, stepName, instanceKey);
-                    return;
-                }
-
-                using var span = SagaTracer.Instance.StartStepSpan(saga.Name, stepName, instanceKey);
-                try
-                {
-                    handler(actor, msg).GetAwaiter().GetResult();
-                    saga.StepJournal.MarkStepCompleted(saga.Name, instanceKey, stepName);
-                    span.SetOutcome(FlowOutcome.Success);
-                }
-                catch (Exception ex)
-                {
-                    span.SetOutcome(FlowOutcome.Failure);
-                    SagaTracer.Instance.OnStepFailed(saga.Name, stepName, instanceKey, ex);
-                    throw;
-                }
-            }
-        }
-    }
-
-    internal sealed class SagaAsyncCancellableHandler<TMessage> : IDispatchHandler
-        where TMessage : IDispatchMessage
-    {
-        private readonly SagaDefinition saga;
-        private readonly string stepName;
-        private readonly Func<TMessage, string> instanceKeySelector;
-        private readonly Func<ActorV2, TMessage, CancellationToken, Task> handler;
-
-        internal SagaAsyncCancellableHandler(SagaDefinition saga, string stepName,
-            Func<TMessage, string> instanceKeySelector, Func<ActorV2, TMessage, CancellationToken, Task> handler)
-        {
-            this.saga = saga;
-            this.stepName = stepName;
-            this.instanceKeySelector = instanceKeySelector;
-            this.handler = handler;
-        }
-
-        public string HandlerName => $"{saga.Name}.{stepName}";
-
-        public void Execute(ActorV2 actor, string rawMessage, CancellationToken ct)
-        {
-            var msg = (TMessage)TMessage.Deserialize(rawMessage);
-            var instanceKey = instanceKeySelector(msg);
-
-            if (saga.StepJournal.StepAlreadyCompleted(saga.Name, instanceKey, stepName))
-            {
-                SagaTracer.Instance.OnStepSkippedByIdempotency(saga.Name, stepName, instanceKey);
-                return;
-            }
-
-            using (SagaTracer.Instance.Idle.WaitingForKeyLock.Begin($"saga={saga.Name} key={instanceKey}"))
-            using (saga.KeyLock.AcquireAsync(instanceKey, ct).GetAwaiter().GetResult())
-            {
-                if (saga.StepJournal.StepAlreadyCompleted(saga.Name, instanceKey, stepName))
-                {
-                    SagaTracer.Instance.OnStepSkippedByIdempotency(saga.Name, stepName, instanceKey);
-                    return;
-                }
-
-                using var span = SagaTracer.Instance.StartStepSpan(saga.Name, stepName, instanceKey);
-                try
-                {
-                    handler(actor, msg, ct).GetAwaiter().GetResult();
-                    saga.StepJournal.MarkStepCompleted(saga.Name, instanceKey, stepName);
-                    span.SetOutcome(FlowOutcome.Success);
-                }
-                catch (Exception ex)
-                {
-                    span.SetOutcome(FlowOutcome.Failure);
-                    SagaTracer.Instance.OnStepFailed(saga.Name, stepName, instanceKey, ex);
-                    throw;
-                }
+                span.SetOutcome(FlowOutcome.Failure);
+                SagaTracer.Instance.OnStepFailed(saga.Name, stepName, instanceKey, ex);
+                throw;
             }
         }
     }

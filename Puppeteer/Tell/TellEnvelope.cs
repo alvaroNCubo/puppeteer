@@ -1,3 +1,5 @@
+using System.Collections.Generic;
+
 namespace Puppeteer.Tell
 {
 	// Envelope that travels from the origin actor (A) to the transport, and from the
@@ -24,7 +26,10 @@ namespace Puppeteer.Tell
 		string Addressee,
 		// Optional logical instance the sender can name in its own vocabulary
 		// (`to Loyalty('<id>')`). Null for a role-only tell — the key that selects an
-		// instance then rides in the payload and is resolved by the receiver.
+		// instance then rides in the payload and is resolved by the receiver. When the
+		// sentence names the hearer by several coordinates (`to Ledger('a', @day)`),
+		// this is the SENDER'S deterministic rendering of them: opaque, compared only
+		// for equality, and echoed back by the acknowledgement.
 		string AddresseeInstanceId,
 		string CausalEventId,
 		string ReactionName,
@@ -46,5 +51,13 @@ namespace Puppeteer.Tell
 		// domain fact alone, exactly as it never records ip/user/offset. Null when
 		// tracing is off. See Puppeteer.Tell.TraceContext.
 		string TraceParent = null,
-		string TraceState = null);
+		string TraceState = null,
+		// The hearer's coordinates exactly as the sentence named them, typed and in
+		// order (`to Ledger('subject-7', @day)` -> ["subject-7", day]). The sender
+		// never encodes them: it does not know the hearer's Formation and must not.
+		// A transport that does know it (a laned broker binding declares it) resolves
+		// them to the hearer's canonical key; any other transport keeps using
+		// AddresseeInstanceId. Null for a role-only tell. Not journaled on its own —
+		// the sentence already carries the expressions they were evaluated from.
+		IReadOnlyList<object> AddresseeCoordinates = null);
 }

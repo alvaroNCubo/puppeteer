@@ -70,6 +70,21 @@ namespace Choreography.Told
             this.consumer = new BrokerTellConsumer(broker, topic, logger);
         }
 
+        // A listener for ONE instance of the role: it takes only the tells addressed to
+        // that instance. The others on the role's topic belong to other instances, and
+        // are neither applied nor acknowledged here.
+        internal ToldListener(PerformanceV2 receiver, IMessageBroker broker, string topic, string role, string instance, IPuppeteerLogger logger)
+        {
+            this.receiver = receiver ?? throw new ArgumentNullException(nameof(receiver));
+            if (broker == null) throw new ArgumentNullException(nameof(broker));
+            ArgumentException.ThrowIfNullOrWhiteSpace(topic);
+            ArgumentException.ThrowIfNullOrWhiteSpace(role);
+            ArgumentException.ThrowIfNullOrWhiteSpace(instance);
+            this.role = role + "('" + instance + "')";
+            this.logger = logger;
+            this.consumer = new BrokerTellConsumer(broker, topic, instance, logger);
+        }
+
         // Begin a mapping for a message the hearer expects to be told. Terminate it
         // with .With<T>(...).Command(...) to run a command, or .With<T>(...).Enact(...)
         // to journal an Action lowered from an authoring notation. Must be called
@@ -82,12 +97,12 @@ namespace Choreography.Told
             return new ToldBinding(this, messageName);
         }
 
-        internal void Register(string messageName, string declaration, string text, bool isEnact)
+        internal void Register(string messageName, string declaration, string check, string text, bool isEnact)
         {
             if (started) throw new InvalidOperationException("Cannot register a Told mapping after Start().");
             if (mappings.ContainsKey(messageName))
                 throw new InvalidOperationException($"A Told mapping for message '{messageName}' already exists on this listener.");
-            mappings[messageName] = new ToldMapping(declaration, text, isEnact);
+            mappings[messageName] = new ToldMapping(declaration, check, text, isEnact);
         }
 
         // Begin consuming. One-shot: registrations are frozen and the consumer is
@@ -105,20 +120,20 @@ namespace Choreography.Told
 
         // BrokerTellConsumer contract: return true once the hearer's command has
         // committed (the signal to ack the origin); false leaves the record unacked.
-        private bool Apply(ReceivedTell rt)
+        private void Apply(ReceivedTell rt)
         {
             if (string.IsNullOrEmpty(rt.MessageName) || !mappings.TryGetValue(rt.MessageName, out ToldMapping mapping))
             {
-                // A message this listener was not told to expect. Do not ack — the
-                // origin stays pending and the gap is visible rather than silently
-                // absorbed by a hearer that has no command for it.
-                logger?.Debug($"[ToldListener:{role}] no Told mapping for message '{rt.MessageName}'; not acking '{rt.Id}'.");
-                return false;
+            // A message this listener was not told to expect. It still ARRIVED, so the
+            // origin is not left waiting on a gap that is this hearer's to close: a
+            // missing mapping is a configuration fault here, and it is visible here.
+            logger?.Debug($"[ToldListener:{role}] no Told mapping for message '{rt.MessageName}'; dropping '{rt.Id}'.");
+            return;
             }
 
             lock (appliedLock)
             {
-                if (rt.Id != null && appliedIds.Contains(rt.Id)) return true; // already applied; re-ack only
+            if (rt.Id != null && appliedIds.Contains(rt.Id)) return; // already applied
             }
 
             Parameters values = mapping.BuildValues(rt.Arguments);
@@ -143,15 +158,22 @@ namespace Choreography.Told
                 // and never re-consumes the told nor re-runs the transpiler. If Told is
                 // ever hoisted into a replayed Reaction body, this transform must STAY
                 // author-side (the notation is an input, not a journaled fact).
+                //
+                // The hearer's own check (declared on the mapping) is the guard of its
+                // command: a value it must refuse is refused there, before anything is
+                // journaled. A command that throws instead is journaled as a failed act and
+                // fails again on every rehydration. When the tell also carries the sender's
+                // check, both guard the command.
+                string check = mapping.CheckCombinedWith(rt.Check);
                 if (mapping.IsEnact)
                 {
-                    if (!string.IsNullOrEmpty(rt.Check))
-                        receiver.PerformCheckThenEnact(rt.Check, mapping.Notation, values);
+                    if (check.Length > 0)
+                        receiver.PerformCheckThenEnact(check, mapping.Notation, values);
                     else
                         receiver.PerformEnact(mapping.Notation, values);
                 }
-                else if (!string.IsNullOrEmpty(rt.Check))
-                    receiver.Using(rt.Check, mapping.Command).WithParameters(values).PerformCheckThenCommand();
+                else if (check.Length > 0)
+                    receiver.Using(check, mapping.Command).WithParameters(values).PerformCheckThenCommand();
                 else
                     receiver.Using(mapping.Command).WithParameters(values).PerformCommand();
                 span.SetOutcome(FlowOutcome.Success);
@@ -159,8 +181,8 @@ namespace Choreography.Told
             catch (Exception ex)
             {
                 span.SetOutcome(FlowOutcome.Failure);
-                logger?.Error($"[ToldListener:{role}] applying '{rt.MessageName}' (id '{rt.Id}') failed; not acking.", ex);
-                return false;
+                logger?.Error($"[ToldListener:{role}] applying '{rt.MessageName}' (id '{rt.Id}') failed.", ex);
+            return;
             }
             finally
             {
@@ -171,7 +193,6 @@ namespace Choreography.Told
             {
                 if (rt.Id != null) appliedIds.Add(rt.Id);
             }
-            return true;
         }
 
         public void Dispose()
@@ -189,17 +210,28 @@ namespace Choreography.Told
     internal readonly struct ToldMapping
     {
         private readonly string declaration; // "" when the message carries no payload
+        private readonly string check;        // "" when the hearer declared no check
         private readonly string text;         // the command template OR the enact notation
 
         internal bool IsEnact { get; }
         internal string Command => text;      // the DSL the hearer runs (Command mapping)
         internal string Notation => text;     // the authoring notation the hearer enacts (Enact mapping)
 
-        internal ToldMapping(string declaration, string text, bool isEnact)
+        internal ToldMapping(string declaration, string check, string text, bool isEnact)
         {
             this.declaration = declaration ?? string.Empty;
+            this.check = check ?? string.Empty;
             this.text = text;
             IsEnact = isEnact;
+        }
+
+        // The check that guards this uptake: the hearer's own, the sender's carried one,
+        // or both in sequence. "" when neither is present.
+        internal string CheckCombinedWith(string senderCheck)
+        {
+            if (string.IsNullOrEmpty(senderCheck)) return check;
+            if (check.Length == 0) return senderCheck;
+            return senderCheck + " " + check;
         }
 
         // Rebuild the typed, named Parameters from the ordered VALUES that crossed
@@ -223,6 +255,7 @@ namespace Choreography.Told
         private readonly ToldListener owner;
         private readonly string messageName;
         private readonly List<string> declarationParts = new List<string>();
+        private string check;
 
         internal ToldBinding(ToldListener owner, string messageName)
         {
@@ -239,12 +272,24 @@ namespace Choreography.Told
             return this;
         }
 
+        // The hearer's guard for this message, evaluated against its own state with the
+        // declared values bound (as `@name`). A told that fails it is refused before the
+        // write lock commits anything, and leaves no entry in the hearer's journal; the
+        // tell is still acknowledged, because the acknowledgement says it arrived.
+        public ToldBinding Check(string checkScript)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(checkScript);
+            if (check != null) throw new InvalidOperationException($"The Told mapping for message '{messageName}' already declares a check.");
+            check = checkScript;
+            return this;
+        }
+
         // The command the hearer already owns, referencing the declared values as
         // `@name`. Registers the mapping and returns the listener for chaining.
         public ToldListener Command(string commandTemplate)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(commandTemplate);
-            owner.Register(messageName, string.Join(",", declarationParts), commandTemplate, isEnact: false);
+            owner.Register(messageName, string.Join(",", declarationParts), check, commandTemplate, isEnact: false);
             return owner;
         }
 
@@ -258,7 +303,7 @@ namespace Choreography.Told
         public ToldListener Enact(string notation)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(notation);
-            owner.Register(messageName, string.Join(",", declarationParts), notation, isEnact: true);
+            owner.Register(messageName, string.Join(",", declarationParts), check, notation, isEnact: true);
             return owner;
         }
 

@@ -22,12 +22,10 @@ namespace Choreography.Saga
         }
 
         public SpanGroup Span { get; }
-        public IdleGroup Idle { get; }
 
         private SagaTracer() : base()
         {
             Span = new SpanGroup(this);
-            Idle = new IdleGroup(this);
         }
 
         internal IFlowSpan StartStepSpan(string sagaName, string stepName, string instanceKey)
@@ -60,14 +58,6 @@ namespace Choreography.Saga
 
             public SpanFactory Step                    => t.DefineSpan("Saga.Step",                   "choreography.saga");
             public SpanFactory StepSkippedByIdempotency => t.DefineSpan("Saga.StepSkippedByIdempotency", "choreography.saga");
-        }
-
-        public sealed class IdleGroup
-        {
-            private readonly SagaTracer t;
-            internal IdleGroup(SagaTracer t) { this.t = t; }
-
-            public IdleFactory WaitingForKeyLock => t.DefineIdle("Saga.WaitingForKeyLock", "choreography.saga");
         }
     }
 }

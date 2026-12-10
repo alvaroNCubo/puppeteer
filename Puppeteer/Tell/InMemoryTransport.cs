@@ -72,7 +72,7 @@ namespace Puppeteer.Tell
 		}
 
 		// Test hook: simulates the reception of an ack from the receiver. Invokes the
-		// registered handler, which in Plan 6 will be the one that journals the sentence `tell ack ...
+		// registered handler, which in Plan 6 will be the one that journals the sentence `delivered ...
 		// from <Target>(<id>)` and emits an implicit MarkAsSkip over the pair.
 		public void TriggerAck(AckEnvelope envelope)
 		{
