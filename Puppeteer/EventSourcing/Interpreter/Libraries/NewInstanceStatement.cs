@@ -9,18 +9,63 @@ using System.Text;
 namespace Puppeteer.EventSourcing.Interpreter.Libraries
 {
 
+	// What an assignment says about the name it writes. Scope (where a name is visible) and
+	// lifetime (how long its slot lives) are independent axes, so the lifetime is never
+	// inferred from the block an assignment sits in: `keep` declares a slot of puppet memory
+	// (it lives as long as the puppet and is rebuilt by replay), `var` declares a local (it
+	// lives as long as its block, or the perform at top level), and a plain assignment
+	// declares nothing: it writes a slot some declaration already introduced.
+	internal enum DeclarationKind
+	{
+		Assignment,
+		Keep,
+		Var
+	}
+
 	class NewInstanceStatement : Statement
 	{
 		private readonly AstExpression lValue;
 		private readonly AstExpression rValue;
 		private readonly SymbolTable symbolTable;
+		private readonly DeclarationKind declarationKind;
+		private readonly string enclosingUpgradeName;
 
 		internal NewInstanceStatement(SymbolTable symbolTable, AstExpression lValue, AstExpression rValue)
+			: this(symbolTable, lValue, rValue, DeclarationKind.Assignment, null)
 		{
+		}
+
+		internal NewInstanceStatement(SymbolTable symbolTable, AstExpression lValue, AstExpression rValue, DeclarationKind declarationKind, string enclosingUpgradeName)
+		{
+			ArgumentNullException.ThrowIfNull(symbolTable);
+			ArgumentNullException.ThrowIfNull(lValue);
+			ArgumentNullException.ThrowIfNull(rValue);
+			if (declarationKind != DeclarationKind.Assignment && !(lValue is Id))
+			{
+				throw new LanguageException($"'{(declarationKind == DeclarationKind.Keep ? "keep" : "var")}' declares a name; it cannot be applied to a member, an element or an expression.");
+			}
+			if (enclosingUpgradeName != null && declarationKind != DeclarationKind.Keep)
+			{
+				throw new LanguageException("Only a 'keep' declaration records the upgrade it belongs to.");
+			}
+
 			this.lValue = lValue;
 			this.rValue = rValue;
 			this.symbolTable = symbolTable;
+			this.declarationKind = declarationKind;
+			this.enclosingUpgradeName = enclosingUpgradeName;
 		}
+
+		internal DeclarationKind Kind => declarationKind;
+
+		internal bool IsKeep => declarationKind == DeclarationKind.Keep;
+
+		internal bool IsVar => declarationKind == DeclarationKind.Var;
+
+		// The label of the upgrade whose body holds this `keep`, or null for a `keep` at the
+		// top level of the script. A `keep` inside an upgrade that was already applied does not
+		// run again, so it does not collide with the slot it created the first time.
+		internal string EnclosingUpgradeName => enclosingUpgradeName;
 
 		internal AstExpression LValue
 		{
@@ -38,6 +83,57 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			}
 		}
 
+		// The variable this assignment writes into, directly or through what it holds:
+		// `x = v` writes x, and `x.Member = v`, `x.Inner.Member = v` and `x[i] = v` write
+		// into the object x holds. Null when the target is not reached from a variable,
+		// e.g. a member of an object constructed in the same expression.
+		internal Id AssignedVariable()
+		{
+			return RootVariable(lValue);
+		}
+
+		internal static LanguageException GlobalAssignmentInCheck(string globalName)
+		{
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(globalName);
+			return new LanguageException($"Assignment to the global '{globalName}' is not valid in a check. A check only decides whether a command runs and is never journaled, so a value it wrote into the subject could not be rebuilt from the journal. Assign to a local of the check (a name that is not a global of the subject) or move the assignment into the command.");
+		}
+
+		internal static LanguageException KeepInReadOnlyContext(string name, string context)
+		{
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(name);
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(context);
+			return new LanguageException($"'keep {name}' is not valid in {context}. {char.ToUpperInvariant(context[0])}{context.Substring(1)} reads the actor without changing it and is never journaled, so a slot of puppet memory it declared could not be rebuilt. Use 'var {name}' for a local.");
+		}
+
+		internal static LanguageException NotDeclared(string name)
+		{
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(name);
+			return new LanguageException($"'{name}' is not declared. Declare it with 'var {name} = ...;' for a local, or with 'keep {name} = ...;' for a slot of puppet memory.");
+		}
+
+		internal static LanguageException KeepOfExistingSlot(string name)
+		{
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(name);
+			return new LanguageException($"'keep {name}' declares a slot that is already in puppet memory. Assign it with '{name} = ...;'.");
+		}
+
+		private static Id RootVariable(AstExpression target)
+		{
+			switch (target)
+			{
+				case Id id:
+					return id;
+				case DottedId dotted:
+					return dotted.Receiver;
+				case ChainedDotAccess chained:
+					return RootVariable(chained.Instance);
+				case SubscriptAstExpression subscript:
+					return RootVariable(subscript.Collection);
+				default:
+					return null;
+			}
+		}
+
 		internal override void Execute(ExecutionOutput output)
 		{
 			// Every member assignment shape goes through the same DotAccess contract: a
@@ -49,20 +145,22 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			{
 				RejectMethodCallAsLValue(reference);
 
+				// The receiver is evaluated once: a call in its chain must not run again for the
+				// member lookup.
 				object value = reference.GetTarget();
 				object rightExpressionValue = rValue.Execute();
 
-				FieldInfo fieldInfo = FindField();
+				FieldInfo fieldInfo = FindField(value);
 				if (fieldInfo != null)
 				{
 					fieldInfo.SetValue(value, TypeConversion.ImplicitCast(rightExpressionValue, fieldInfo.FieldType));
 					return;
 				}
 
-				PropertyInfo propertyInfo = FindProperty();
+				PropertyInfo propertyInfo = FindProperty(value);
 				if (propertyInfo != null)
 				{
-					propertyInfo.SetValue(value, TypeConversion.ImplicitCast(rightExpressionValue, propertyInfo.PropertyType));
+					propertyInfo.SetValue(value, TypeConversion.ImplicitCast(rightExpressionValue, propertyInfo.PropertyType), BindingFlags.DoNotWrapExceptions, null, null, null);
 					return;
 				}
 				throw new LanguageException($"Type '{value.GetType()}' does not have an assignable member named '{reference.Property()}'.");
@@ -125,6 +223,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		{
 			if (TryGetDeclaredVariable(out Id declaredVariable))
 			{
+				// The storage of a `keep` in the body of an upgrade is allocated ahead, at the
+				// top of the Program (see Program.ProgramExpression).
+				if (declaredVariable.LValueStorageExpression != null) return Expression.Empty();
 				return declaredVariable.AllocateStorageExpression(parametersParam, useLValueReference: declaredVariable.IsLValue);
 			}
 
@@ -152,7 +253,10 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		{
 			get
 			{
-				if (lValue is Id id && id.IsLValue && id.IsOriginalLValueDeclaration)
+				// A `keep` inside a block (the body of an upgrade) declares a slot of puppet
+				// memory: its storage is the Program's, declared once at the top of the
+				// lambda, so the block must not redeclare it and hide it from what follows.
+				if (lValue is Id id && id.IsLValue && id.IsOriginalLValueDeclaration && id.IsLocalVariable)
 				{
 					return id.LValueStorageExpression;
 				}
@@ -535,12 +639,13 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			{
 				Type valueType = rValue.ComputeType();
 				string variableName = (rValue is Id idRValue) ? idRValue.Name : null;
-				value = new TypedValuePlaceholder(valueType, variableName);
+				bool isLocal = rValue is Id localRValue && localRValue.IsLocalVariable;
+				value = new TypedValuePlaceholder(valueType, variableName, isLocal: isLocal);
 			}
 
 			if (targetName != null && targetType != null)
 			{
-				patternAst.RegisterAssignment(targetName, targetType, value, position);
+				patternAst.RegisterAssignment(targetName, targetType, value, position, ((Id)lValue).IsLocalVariable, IsKeep);
 			}
 
 			if (targetType != null && lValue is Id variable && variable.IsGlobalVariable)
@@ -555,6 +660,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			if (lValue != null && rValue != null)
 			{
 				if (tabs > 0) result.Append(GenerateTabs(tabs));
+				if (declarationKind == DeclarationKind.Keep) result.Append("keep ");
+				else if (declarationKind == DeclarationKind.Var) result.Append("var ");
 				lValue.write(result, databaseType);
 				result.Append(" = ");
 				rValue.write(result, databaseType);
@@ -570,10 +677,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			if (reference.Method() != null) throw new LanguageException($"Cannot assign to the result of a method call ('{reference.Method()}').");
 		}
 
-		private FieldInfo FindField()
+		private FieldInfo FindField(object instance)
 		{
 			DotAccess reference = (DotAccess)lValue;
-			object instance = (object)reference.GetTarget();
 			string targetFieldName = reference.Property();
 			FieldInfo fieldEncontrado = null;
 			foreach (FieldInfo field in instance.GetType().GetFields(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance))
@@ -639,10 +745,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			return null;
 		}
 
-		private PropertyInfo FindProperty()
+		private PropertyInfo FindProperty(object instance)
 		{
 			DotAccess reference = (DotAccess)lValue;
-			object instance = (object)reference.GetTarget();
 
 			string targetPropertyName = reference.Property();
 

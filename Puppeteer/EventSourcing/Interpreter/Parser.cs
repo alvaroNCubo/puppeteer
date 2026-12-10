@@ -23,6 +23,11 @@ namespace Puppeteer.EventSourcing.Interpreter
         // Reset at the start of ParseProgram. Detects static duplicates in the same script.
         private readonly HashSet<string> upgradeNamesInProgram = new HashSet<string>(StringComparer.Ordinal);
 
+        // The level of the body of the top-level upgrade being parsed, and its label; null
+        // outside one. A `keep` is valid exactly at this level (see KeepPlacement).
+        private int[] topLevelUpgradeBodyLevel;
+        private string topLevelUpgradeName;
+
         // Set to true if the parse of the current Program creates an OpEval or EvalStatement.
         // Reset at the start of ParseProgram; carried into Program.HasEval so that
         // ValidateStatically does not have to walk the AST looking for evals.
@@ -31,7 +36,7 @@ namespace Puppeteer.EventSourcing.Interpreter
         // True while re-parsing a journaled script during rehydration (Parser.Rehydrate).
         // Set at the start of ParseProgram. Journal replay OVERLOADS isCheck to mean "don't
         // need output" and re-parses ordinary COMMANDS, so the read-only-context guards
-        // (which reject the journal-writing constructs 'expose' and 'upgrade' in a check)
+        // (which reject the journal-writing construct 'upgrade' in a check)
         // must NOT fire on replay — a replayed command may legitimately contain them.
         private bool parsingRehydration;
 
@@ -43,9 +48,14 @@ namespace Puppeteer.EventSourcing.Interpreter
 			primitiveTypes["double"] = typeof(double);
 			primitiveTypes["datetime"] = typeof(DateTime);
 			primitiveTypes["decimal"] = typeof(decimal);
-			CultureInfo original = CultureInfo.GetCultureInfo("en-US");
-			customFormat = (NumberFormatInfo)original.NumberFormat.Clone();
-			customFormat.NumberDecimalSeparator = ".";
+			// The numeric literal of the DSL is a form the language defines, not one a
+			// locale supplies: its decimal separator is always '.'. Reading it through
+			// the invariant NumberFormatInfo states that form directly, and asks the
+			// runtime for no culture data at all. Naming a culture instead made the
+			// form depend on that culture BEING PRESENT: a runtime built without
+			// globalization data has no named culture to hand back, and the lookup
+			// throws before a single script is parsed.
+			customFormat = CultureInfo.InvariantCulture.NumberFormat;
 		}
 
         internal Parser(DomainLibraries libraries, SymbolTable symbolTable)
@@ -74,8 +84,80 @@ namespace Puppeteer.EventSourcing.Interpreter
 				// via ParseProgram directly — those legitimately have no Check() and must
 				// not be rejected on journal replay.
 				RequireAtLeastOneRejectingCheck(result);
+				RequireNoTell(result);
+				RequireNoRemember(result);
+				RequireNoGlobalAssignment(result);
+			}
+			if (isQuery || isCheck)
+			{
+				RequireNoKeep(result, isQuery ? "a query" : "a check");
 			}
 			return result;
+		}
+
+		// A query or a check reads the actor without changing it and is never journaled, so a
+		// slot of puppet memory it declared could not be rebuilt by replay. Same placement rule
+		// as RequireNoTell: replay re-parses journaled commands with isCheck overloaded.
+		private static void RequireNoKeep(Program program, string context)
+		{
+			foreach (NewInstanceStatement assignment in program.Collect<NewInstanceStatement>())
+			{
+				if (assignment.IsKeep)
+				{
+					throw NewInstanceStatement.KeepInReadOnlyContext(((Id)assignment.LValue).Name, context);
+				}
+			}
+		}
+
+		// A check decides whether a command runs and is never journaled, so a value it wrote
+		// into the subject's state would be state the journal cannot rebuild — and the check
+		// runs twice, once unlocked and again under the write lock. Every assignment whose
+		// target is a global of the subject, or is reached from one (a member or an element
+		// of what a global holds), is refused, at any depth of blocks, unless a `var` of the
+		// check declares the name it writes. The '@' alias is dropped by the Lexer, so a
+		// parameter that shares a global's name is that global here and is refused as well.
+		// Same placement rule as RequireNoTell: replay re-parses journaled commands, which
+		// legitimately assign globals, with isCheck overloaded.
+		private void RequireNoGlobalAssignment(Program program)
+		{
+			foreach (NewInstanceStatement assignment in program.Collect<NewInstanceStatement>())
+			{
+				Id target = assignment.AssignedVariable();
+				if (target == null) continue;
+				// A local of the check may share a name with a slot of puppet memory: the
+				// declaration says which one the check means, so the name alone refuses nothing.
+				if (program.DeclaresLocalFor(target)) continue;
+				if (symbolTable.HasVariable(target.Name))
+				{
+					throw NewInstanceStatement.GlobalAssignmentInCheck(target.Name);
+				}
+			}
+		}
+
+		// A check reads the actor without changing it, and it is evaluated twice —
+		// once unlocked and again under the write lock — so a tell there would
+		// dispatch on a speculative reading, twice. Like the guard above, this must
+		// live in Parse: ParseProgram also runs for journal replay, where isCheck is
+		// overloaded to mean "no output needed" and a journaled command legitimately
+		// carries a tell.
+		private static void RequireNoTell(Program program)
+		{
+			if (program.ContainsTell)
+			{
+				throw new LanguageException("'tell' is not valid in a check. A check reads the actor without changing it, and it is evaluated twice — once unlocked and again under the write lock — so a tell there would dispatch on a speculative reading. Move the tell into the command the check guards.");
+			}
+		}
+
+		// Same placement rule as RequireNoTell: refusing `remember` inside
+		// ParseRememberStatement on isCheck also refused every journaled command that
+		// arms a commitment when Rehydrate() re-parsed it, so the commitment was never
+		// rebuilt from the journal.
+		private static void RequireNoRemember(Program program)
+		{
+			if (program.ContainsRemember)
+			{
+				throw new LanguageException("'remember' is not valid in a check script: a check only decides whether a command runs, it commits the subject to nothing.");
+			}
 		}
 
 		private static void RequireAtLeastOneRejectingCheck(Program program)
@@ -104,9 +186,16 @@ namespace Puppeteer.EventSourcing.Interpreter
 			symbolTable.InEvalMode = true;
 			// An Eval body re-parsed at runtime does not carry the rehydration mark; when it
 			// runs during replay the RecoveringState signal covers it (see IsReadOnlyUserContext).
-			Program result = ParseProgram(currLevel, isQuery, isCheck, isRehydration: false);
-			symbolTable.InEvalMode = previousIsEval;
-			return result;
+			try
+			{
+				return ParseProgram(currLevel, isQuery, isCheck, isRehydration: false);
+			}
+			finally
+			{
+				// Restored even when the body is refused, or every later parse on this
+				// symbol table would still believe it is inside an Eval.
+				symbolTable.InEvalMode = previousIsEval;
+			}
 		}
 
 		internal void SetSource(string source)
@@ -118,6 +207,8 @@ namespace Puppeteer.EventSourcing.Interpreter
 		private Program ParseProgram(int[] currLevel, bool isQuery, bool isCheck, bool isRehydration)
 		{
             upgradeNamesInProgram.Clear();
+            topLevelUpgradeBodyLevel = null;
+            topLevelUpgradeName = null;
             hasEvalInProgram = false;
             parsingRehydration = isRehydration;
             List<Statement> statements = new List<Statement>();
@@ -144,6 +235,7 @@ namespace Puppeteer.EventSourcing.Interpreter
 			lexer.Accept(TokenType.eof);
 			Program resultingProgram = new Program(libraries, this.source, symbolTable, statements, currLevel, isQuery, isCheck, isRehydration);
 			resultingProgram.HasEval = hasEvalInProgram;
+			resultingProgram.ValidateDeclarationsStatically();
 			// Lever 1 of the Now optimization: precompute (once per parse, outside the
 			// hot path) whether the program references the SYSTEM Now parameter. Conservative with
 			// HasEval: an Eval may synthesize the reference and it is not visible to the static scan.
@@ -180,9 +272,6 @@ namespace Puppeteer.EventSourcing.Interpreter
 				case TokenType.print:
 					result = ParsePrintStatement(currLevel, isCheck);
 					break;
-				case TokenType.expose:
-					result = ParseExposeStatement(currLevel, isQuery, isCheck);
-					break;
 				case TokenType.IF:
 					result = ParseIfStatement(currLevel, ref blockNumber, isQuery, isCheck);
 					break;
@@ -197,10 +286,29 @@ namespace Puppeteer.EventSourcing.Interpreter
                     result = ParseKeywordAsIdentifierStatement(currLevel, isQuery, isCheck);
                     break;
                 case TokenType.upgrade:
-                    result = ParseUpgradeStatement(currLevel, isQuery, isCheck);
+                    result = ParseUpgradeStatement(currLevel, ref blockNumber, isQuery, isCheck);
                     break;
                 case TokenType.tell:
                     result = ParseTellStatement(currLevel, isQuery, isCheck);
+                    break;
+                case TokenType.tells:
+                    result = ParseTellsToStatement(currLevel, isQuery, isCheck);
+                    break;
+                case TokenType.delivered:
+                    result = ParseDeliveredStatement(currLevel, isQuery);
+                    break;
+                case TokenType.undelivered:
+                    result = ParseUndeliveredStatement(currLevel, isQuery);
+                    break;
+                case TokenType.remember:
+                    result = ParseRememberStatement(currLevel, ref blockNumber, isQuery, isCheck);
+                    break;
+                case TokenType.until:
+                case TokenType.@while:
+                    // 'until' / 'while' only exist as the trailing clause of a `remember`
+                    // (consumed there). At the head of a statement they can only be a plain
+                    // identifier from a script authored before the words were reserved.
+                    result = ParseKeywordAsIdentifierStatement(currLevel, isQuery, isCheck);
                     break;
                 case TokenType.define:
                     result = ParseDefineActionStatement(currLevel, isQuery, isCheck);
@@ -209,7 +317,14 @@ namespace Puppeteer.EventSourcing.Interpreter
 					result = ParseBlock(IncLevel(currLevel, ++blockNumber), isQuery, isCheck);
 					break;
                 case TokenType.id:
-					result = ParseCreateOrCallStatement(currLevel, isQuery, isCheck);
+					if (IsDeclarationKeyword(out DeclarationKind declarationKind))
+					{
+						result = ParseDeclarationOrStatement(declarationKind, currLevel, isQuery, isCheck);
+					}
+					else
+					{
+						result = ParseCreateOrCallStatement(currLevel, isQuery, isCheck);
+					}
 					break;
                 case TokenType.EVAL:
                     result = ParseEvalStatement(currLevel, isQuery, isCheck);
@@ -397,6 +512,88 @@ namespace Puppeteer.EventSourcing.Interpreter
 			return result;
 		}
 
+		// The attention mechanism's statement (see RememberStatement):
+		//
+		//     remember (<start> [, <frequency> [, <times>]]) { <body> } [until | while (<condition>);]
+		//     remember settled <appointmentId>;          -- framework-emitted terminal sentence
+		//
+		// 'remember' is the construct only when followed by '(' or the contextual word
+		// 'settled'. Anywhere else it is a plain identifier from a script authored before
+		// the word was reserved, reinterpreted as an ordinary create/call statement so
+		// replay of historical entries survives — the same treatment 'foreach' gets.
+		private Statement ParseRememberStatement(int[] currLevel, ref int blockNumber, bool isQuery, bool isCheck)
+		{
+			string keywordLexeme = lexer.CurrentLexeme().ToString();
+			lexer.Accept(TokenType.remember);
+
+			if (lexer.CurrentToken.Type == TokenType.id && LexemeEqualsIgnoreCase("settled"))
+			{
+				lexer.Accept(TokenType.id);
+				// The id is an EXPRESSION, not a literal, so the sentence's canonical text
+				// is the same for every commitment: one Action, one stable ActionId, the id
+				// travelling as an argument. A literal here would mint a new Action per
+				// appointment and journal a Script the matcher cannot see.
+				AstExpression appointmentId = ParseExpression(currLevel);
+				lexer.Accept(TokenType.semicolon);
+				return new RememberSettledStatement(symbolTable, appointmentId);
+			}
+
+			if (lexer.CurrentToken.Type != TokenType.lParen)
+			{
+				Id head = new Id(symbolTable, keywordLexeme, currLevel);
+				AstExpression dotChain = ContinueDotChain(head, currLevel);
+				return FinishCreateOrCallStatement(dotChain, currLevel, isQuery, isCheck);
+			}
+
+			if (isQuery)
+			{
+				throw new LanguageException($"'remember' is not valid in PerformQuery. It can only be used in PerformCmd because arming a commitment is part of an act the journal must record (at line {Row()}, column {Column()}).");
+			}
+			lexer.Accept(TokenType.lParen);
+			AstExpression start = ParseExpression(currLevel);
+			AstExpression frequency = null;
+			AstExpression times = null;
+			if (lexer.CurrentToken.Type == TokenType.comma)
+			{
+				lexer.Accept(TokenType.comma);
+				frequency = ParseExpression(currLevel);
+				if (lexer.CurrentToken.Type == TokenType.comma)
+				{
+					lexer.Accept(TokenType.comma);
+					times = ParseExpression(currLevel);
+				}
+			}
+			lexer.Accept(TokenType.rParen);
+
+			if (lexer.CurrentToken.Type != TokenType.begin)
+			{
+				throw new LanguageException($"'remember (...)' must be followed by a block '{{ ... }}' holding what to do when the subject is called back, but found '{lexer.CurrentLexeme()}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
+			}
+			// ParseBlock builds the BlockStatement and consumes the optional ';' after '}'.
+			BlockStatement body = (BlockStatement)ParseBlock(IncLevel(currLevel, ++blockNumber), isQuery, isCheck);
+
+			Puppeteer.Attention.AttentionConditionKind conditionKind = Puppeteer.Attention.AttentionConditionKind.None;
+			AstExpression condition = null;
+			if (lexer.CurrentToken.Type == TokenType.until || lexer.CurrentToken.Type == TokenType.@while)
+			{
+				conditionKind = lexer.CurrentToken.Type == TokenType.until
+					? Puppeteer.Attention.AttentionConditionKind.Until
+					: Puppeteer.Attention.AttentionConditionKind.While;
+				lexer.Accept();
+				lexer.Accept(TokenType.lParen);
+				condition = ParseLogicalExpression(currLevel);
+				lexer.Accept(TokenType.rParen);
+				lexer.Accept(TokenType.semicolon);
+			}
+
+			if (frequency != null && times == null && condition == null)
+			{
+				throw new LanguageException($"'remember' with a frequency needs a bound: a times count, an until/while condition, or both. A recurrence without a bound would be a forever by omission (at line {Row()}, column {Column()}).");
+			}
+
+			return new RememberStatement(symbolTable, start, frequency, times, body, conditionKind, condition);
+		}
+
 		private Statement ParseForEachStatement(int[] currLevel, ref int blockNumber, bool isQuery, bool isCheck)
         {
             // 'foreach'/'for' is the loop construct only when followed by '('. In any
@@ -467,7 +664,7 @@ namespace Puppeteer.EventSourcing.Interpreter
             return result;
         }
 
-        private Statement ParseUpgradeStatement(int[] currLevel, bool isQuery, bool isCheck)
+        private Statement ParseUpgradeStatement(int[] currLevel, ref int blockNumber, bool isQuery, bool isCheck)
         {
             if (isQuery)
             {
@@ -477,7 +674,7 @@ namespace Puppeteer.EventSourcing.Interpreter
             // 'upgrade' seeds/migrates the actor by creating journaled globals, so it
             // writes the journal. A check is read-only (like a query): it takes no write
             // lock and persists nothing. Reject 'upgrade' here for the same reason
-            // 'expose' and 'tell' are rejected in read-only contexts -- it is a
+            // 'tell' is rejected in read-only contexts -- it is a
             // command-only construct. Skip during rehydration, which re-parses journaled
             // COMMANDS (that legitimately carry 'upgrade') with isCheck overloaded.
             if (isCheck && !parsingRehydration)
@@ -512,11 +709,25 @@ namespace Puppeteer.EventSourcing.Interpreter
                 throw new LanguageException($"'upgrade' requires a mandatory '{{ ... }}' block (at line {Row()}, column {Column()}, found '{lexer.CurrentToken.Type}').", lexer.CurrentLexeme().ToString(), Row(), Column());
             }
 
-            // KEY: parse the body at currLevel (NOT IncLevel) — 'upgrade' is scope-transparent.
-            // Variables declared inside the body stay at the level where the 'upgrade' appears,
-            // not at the block level. This means upgrade('seed') { x = ... } creates x as global
-            // if the 'upgrade' appears at the top level of the Program.
-            Statement body = ParseBlock(currLevel, isQuery, isCheck);
+            // The body is an ordinary block: its scope bounds its locals like any other block.
+            // What outlives the upgrade is said by `keep`, which is valid at the top level of
+            // the body when the upgrade itself is at the top level of the script.
+            int[] bodyLevel = IncLevel(currLevel, ++blockNumber);
+            int[] outerUpgradeBodyLevel = topLevelUpgradeBodyLevel;
+            string outerUpgradeName = topLevelUpgradeName;
+            bool isTopLevelUpgrade = currLevel.Length == 0;
+            topLevelUpgradeBodyLevel = isTopLevelUpgrade ? bodyLevel : null;
+            topLevelUpgradeName = isTopLevelUpgrade ? upgradeName : null;
+            Statement body;
+            try
+            {
+                body = ParseBlock(bodyLevel, isQuery, isCheck);
+            }
+            finally
+            {
+                topLevelUpgradeBodyLevel = outerUpgradeBodyLevel;
+                topLevelUpgradeName = outerUpgradeName;
+            }
 
             return new UpgradeStatement(symbolTable, upgradeName, body);
         }
@@ -561,7 +772,7 @@ namespace Puppeteer.EventSourcing.Interpreter
                 throw new LanguageException($"'define action' requires a numeric action id but found token type '{lexer.CurrentToken.Type}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
             }
             string actionIdLexeme = lexer.CurrentLexeme().ToString();
-            if (!int.TryParse(actionIdLexeme, out int actionId))
+            if (!int.TryParse(actionIdLexeme, NumberStyles.Integer, CultureInfo.InvariantCulture, out int actionId))
             {
                 throw new LanguageException($"'define action' id '{actionIdLexeme}' is not a valid integer at line {Row()}, column {Column()}.", actionIdLexeme, Row(), Column());
             }
@@ -712,57 +923,48 @@ namespace Puppeteer.EventSourcing.Interpreter
         }
 
         // ============================================================
-        // Tell statement — a directed assertive speech act.
+        // Tell statement -- a directed assertive speech act.
         // Grammar:
-        //   tellStatement := TELL ( ackForm | unackForm | assertiveForm ) SEMICOLON
-        //   ackForm       := "ack" stringLit "from" id [LPAREN expr RPAREN]
-        //   unackForm     := stringLit "unacknowledged" "by" id
-        //   assertiveForm := id [ "with" exprList ] "to" id [LPAREN expr RPAREN] [ "once" expr ]
+        //   tellStatement := TELL id [ "with" exprList ] "to" id [LPAREN expr RPAREN]
+        //                    [ "once" expr ] SEMICOLON
         //
-        // <Message> (the assertive's id) is the SENDER's own vocabulary, validated as
-        // a message name — NOT as a method on the addressee. There is no coupling to
-        // the receiver's API: the message is defined on first use (its typed signature
-        // deduced from the `with` payload). <Addressee> is a logical role resolved by
-        // the runtime binding table; the DSL never names the transport. 'ack', 'from',
-        // 'with', 'to', 'once', 'unacknowledged', 'by' are contextual keywords
-        // (TokenType.id with matching lexeme), the same pattern as 'where' and 'list'.
-        // The ack and unacknowledged forms are framework-emitted (rejected if
-        // user-authored at runtime); they begin with "ack" / a stringLit so they
-        // disambiguate from the assertive form (which begins with the message id).
+        // <Message> (the id after TELL) is the SENDER's own vocabulary, validated as a
+        // message name -- NOT as a method on the addressee. There is no coupling to the
+        // receiver's API: the message is defined on first use (its typed signature
+        // deduced from the `with` payload). <Addressee> is a logical role resolved by the
+        // runtime binding table; the DSL never names the transport. 'with', 'to' and
+        // 'once' are contextual keywords (TokenType.id with matching lexeme), the same
+        // pattern as 'where' and 'list'.
+        //
+        // The FATE of an utterance is not written here. `delivered` and `undelivered`
+        // are sentences of their own, with their own keywords, because they are not
+        // modifiers of the act: they are the record of what became of it, written
+        // afterwards and by the sender alone.
         // ============================================================
         private Statement ParseTellStatement(int[] currLevel, bool isQuery, bool isCheck)
         {
+            // A tell changes the actor: it enqueues an envelope and journals the
+            // sentence that records what the actor decided to say. So it is refused
+            // in the two read-only planes, which evaluate the actor without changing
+            // it. Everywhere a command runs it is welcome, whether that command was
+            // invoked directly or is a Reaction's Causation continuation. The check
+            // plane is refused in Parse, not here: isCheck is overloaded on the
+            // rehydration path to mean "no output needed", so a refusal here would
+            // also reject a journaled command on replay.
             if (isQuery)
             {
-                throw new LanguageException($"'tell' is not valid in PerformQuery. It can only be used in PerformCmd because it produces cross-actor causation that the journal must record (at line {Row()}, column {Column()}).");
+                throw new LanguageException($"'tell' is not valid in PerformQuery. A query reads the actor without changing it, and a tell enqueues an envelope and journals the sentence that records it. Issue the tell from a command instead (at line {Row()}, column {Column()}).");
             }
 
             lexer.Accept(TokenType.tell);
 
-            // Form: tell ack '<id>' from <Addressee>[(<instanceId>)]
-            if (lexer.CurrentToken.Type == TokenType.id && LexemeEqualsIgnoreCase("ack"))
-            {
-                Statement ackResult = ParseTellAckBody(currLevel);
-                lexer.Accept(TokenType.semicolon);
-                return ackResult;
-            }
-
-            // Form: tell '<id>' unacknowledged by <Addressee>
-            if (lexer.CurrentToken.Type == TokenType.stringLit)
-            {
-                Statement unackResult = ParseTellUnacknowledgedBody();
-                lexer.Accept(TokenType.semicolon);
-                return unackResult;
-            }
-
-            // Form: tell <Message> [with <args>] to <Addressee>[(<id>)] [once <idExpr>]
+            // Form: tell <Message> [with <args>] to <Addressee>[(<c1>[, <c2>, ...])] [once <idExpr>]
             if (lexer.CurrentToken.Type != TokenType.id)
             {
                 throw new LanguageException($"'tell' must be followed by a message name, 'ack', or a quoted envelope id, but found token type '{lexer.CurrentToken.Type}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
             }
 
-            string messageName = lexer.CurrentLexeme().ToString();
-            lexer.Accept(TokenType.id);
+            AstExpression messageName = ParseRoleExpression(currLevel, "'tell <Message>'");
 
             AstExpression[] withArgs = Array.Empty<AstExpression>();
             if (lexer.CurrentToken.Type == TokenType.id && LexemeEqualsIgnoreCase("with"))
@@ -777,23 +979,21 @@ namespace Puppeteer.EventSourcing.Interpreter
             }
             lexer.Accept(TokenType.id); // consume 'to'
 
-            if (lexer.CurrentToken.Type != TokenType.id)
-            {
-                throw new LanguageException($"'tell ... to' must be followed by an addressee role identifier, but found token type '{lexer.CurrentToken.Type}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
-            }
-            string addressee = lexer.CurrentLexeme().ToString();
-            lexer.Accept(TokenType.id);
+            AstExpression addressee = ParseRoleExpression(currLevel, "'tell ... to <Addressee>'");
 
-            AstExpression addresseeInstanceId = null;
+            // The instance is named in the HEARER'S coordinates: one for a flat id, one
+            // per dimension when the hearer's address has several. Their number is not
+            // checked here: the hearer's shape is deployment's knowledge, and the
+            // transport that resolves them reports a wrong arity.
+            AstExpression[] addresseeCoordinates = Array.Empty<AstExpression>();
             if (lexer.CurrentToken.Type == TokenType.lParen)
             {
                 lexer.Accept(TokenType.lParen);
-                AstExpression[] instanceArgs = ParseArguments(currLevel);
-                if (instanceArgs.Length != 1)
+                addresseeCoordinates = ParseArguments(currLevel);
+                if (addresseeCoordinates.Length == 0)
                 {
-                    throw new LanguageException($"'tell ... to <Addressee>(...)' instance id must be a single expression in parens, but got {instanceArgs.Length} expressions at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
+                    throw new LanguageException($"'tell ... to <Addressee>(...)' names the instance by at least one coordinate; drop the parens to address the role itself (at line {Row()}, column {Column()}).", lexer.CurrentLexeme().ToString(), Row(), Column());
                 }
-                addresseeInstanceId = instanceArgs[0];
                 lexer.Accept(TokenType.rParen);
             }
 
@@ -813,7 +1013,7 @@ namespace Puppeteer.EventSourcing.Interpreter
 
             lexer.Accept(TokenType.semicolon);
 
-            return new AssertiveTellStatement(symbolTable, messageName, withArgs, addressee, addresseeInstanceId, onceExpression);
+            return new AssertiveTellStatement(symbolTable, messageName, withArgs, addressee, addresseeCoordinates, onceExpression);
         }
 
         // Parse the comma-separated `with` payload, terminated by the 'to' keyword.
@@ -834,32 +1034,117 @@ namespace Puppeteer.EventSourcing.Interpreter
             return args.ToArray();
         }
 
-        private Statement ParseTellAckBody(int[] currLevel)
+        // A name position in a tell sentence: the message name, or an addressee role.
+        // It yields an Id and NOT a literal, because the parser cannot tell `@role` from
+        // `role` -- the lexer absorbs the sigil as a legibility alias. What the word means
+        // is therefore settled at RESOLUTION (see TellStatement.ResolveNamePosition): a
+        // name in scope refers, a name in no scope IS the name.
+        //
+        // The identifier is taken directly rather than through ParseExpression, which
+        // would swallow a following `(` as a call and consume the instance id that
+        // belongs to the sentence.
+        private AstExpression ParseRoleExpression(int[] currLevel, string where)
         {
-            // Already at the lexeme "ack" (TokenType.id).
-            lexer.Accept(TokenType.id); // consume 'ack'
+            if (lexer.CurrentToken.Type == TokenType.id)
+            {
+                string role = lexer.CurrentLexeme().ToString();
+                lexer.Accept(TokenType.id);
+                return new Id(symbolTable, role, currLevel);
+            }
 
             if (lexer.CurrentToken.Type != TokenType.stringLit)
             {
-                throw new LanguageException($"'tell ack' requires a string literal as the ack id, but found token type '{lexer.CurrentToken.Type}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
+                throw new LanguageException($"Expected a name or a @parameter for {where}, but found token type '{lexer.CurrentToken.Type}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
             }
+            return ParseExpression(currLevel);
+        }
 
-            string ackId = lexer.CurrentLexeme().ToString();
-            lexer.Accept(TokenType.stringLit);
+        // `tells to <Name>[, <Name>]*;` -- the actor STATING whom it addresses. The list
+        // is the whole cast, so saying it again without a name withdraws that name, and
+        // `tells to ;` withdraws them all. The word is re-read as a plain identifier when
+        // it is not followed by 'to', so a script authored before it was reserved keeps
+        // parsing, the same treatment 'remember' and 'foreach' already get.
+        private Statement ParseTellsToStatement(int[] currLevel, bool isQuery, bool isCheck)
+        {
+            string keywordLexeme = lexer.CurrentLexeme().ToString();
+            lexer.Accept(TokenType.tells);
 
-            if (!(lexer.CurrentToken.Type == TokenType.id && LexemeEqualsIgnoreCase("from")))
+            if (!(lexer.CurrentToken.Type == TokenType.id && LexemeEqualsIgnoreCase("to")))
             {
-                throw new LanguageException($"'tell ack' requires 'from' after the ack id, but found '{lexer.CurrentLexeme()}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
+                Id head = new Id(symbolTable, keywordLexeme, currLevel);
+                AstExpression dotChain = ContinueDotChain(head, currLevel);
+                return FinishCreateOrCallStatement(dotChain, currLevel, isQuery, isCheck);
             }
-            lexer.Accept(TokenType.id); // consume 'from'
 
-            if (lexer.CurrentToken.Type != TokenType.id)
+            if (isQuery)
             {
-                throw new LanguageException($"'tell ack ... from' must be followed by an addressee role identifier, but found token type '{lexer.CurrentToken.Type}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
+                throw new LanguageException($"'tells to' is not valid in PerformQuery. A query reads the actor without changing it, and declaring an addressee changes what the actor has said about itself (at line {Row()}, column {Column()}).");
             }
 
-            string fromAddressee = lexer.CurrentLexeme().ToString();
-            lexer.Accept(TokenType.id);
+            // The check plane is refused in Parser.Parse through ContainsTell, never here:
+            // ParseProgram also runs for replay, where isCheck means "no output needed".
+            lexer.Accept(TokenType.id); // consume 'to'
+
+            List<string> addresseeNames = new List<string>();
+            while (lexer.CurrentToken.Type == TokenType.id)
+            {
+                addresseeNames.Add(lexer.CurrentLexeme().ToString());
+                lexer.Accept(TokenType.id);
+                if (lexer.CurrentToken.Type != TokenType.comma) break;
+                lexer.Accept(TokenType.comma);
+            }
+
+            if (lexer.CurrentToken.Type != TokenType.semicolon)
+            {
+                throw new LanguageException($"'tells to' takes a comma-separated list of addressee names, or nothing at all to withdraw them, but found token type '{lexer.CurrentToken.Type}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
+            }
+            lexer.Accept(TokenType.semicolon);
+
+            return new TellsToStatement(symbolTable, addresseeNames);
+        }
+
+        // `delivered <id> to <Addressee>[(<instance>)];` -- the origin's record that what
+        // it said reached whom it addressed. Framework-emitted: refused from a script.
+        private Statement ParseDeliveredStatement(int[] currLevel, bool isQuery)
+        {
+            if (isQuery)
+            {
+                throw new LanguageException($"'delivered' is not valid in PerformQuery: recording the fate of an utterance changes the actor (at line {Row()}, column {Column()}).");
+            }
+            lexer.Accept(TokenType.delivered);
+            Statement result = ParseDeliveredBody(currLevel);
+            lexer.Accept(TokenType.semicolon);
+            return result;
+        }
+
+        private Statement ParseUndeliveredStatement(int[] currLevel, bool isQuery)
+        {
+            if (isQuery)
+            {
+                throw new LanguageException($"'undelivered' is not valid in PerformQuery: recording the fate of an utterance changes the actor (at line {Row()}, column {Column()}).");
+            }
+            lexer.Accept(TokenType.undelivered);
+            Statement result = ParseUndeliveredBody(currLevel);
+            lexer.Accept(TokenType.semicolon);
+            return result;
+        }
+
+        private Statement ParseDeliveredBody(int[] currLevel)
+        {
+
+            // The id and the role are EXPRESSIONS, not literals baked into the text. The
+            // sentence therefore has ONE canonical form for every ack this actor will ever
+            // journal — one Action, one stable ActionId, the values travelling as arguments
+            // that a pattern reads through the invocation like any other act.
+            AstExpression ackId = ParseExpression(currLevel);
+
+            if (!(lexer.CurrentToken.Type == TokenType.id && LexemeEqualsIgnoreCase("to")))
+            {
+                throw new LanguageException($"'delivered' requires 'to' after the envelope id, but found '{lexer.CurrentLexeme()}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
+            }
+            lexer.Accept(TokenType.id); // consume 'to'
+
+            AstExpression fromAddressee = ParseRoleExpression(currLevel, "'delivered ... to <Addressee>'");
 
             AstExpression fromInstanceId = null;
             if (lexer.CurrentToken.Type == TokenType.lParen)
@@ -868,44 +1153,33 @@ namespace Puppeteer.EventSourcing.Interpreter
                 AstExpression[] fromIdArgs = ParseArguments(currLevel);
                 if (fromIdArgs.Length != 1)
                 {
-                    throw new LanguageException($"'tell ack ... from <Addressee>(...)' instance id must be a single expression in parens, but got {fromIdArgs.Length} expressions at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
+                    throw new LanguageException($"'delivered ... to <Addressee>(...)' instance id must be a single expression in parens, but got {fromIdArgs.Length} expressions at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
                 }
                 fromInstanceId = fromIdArgs[0];
                 lexer.Accept(TokenType.rParen);
             }
 
-            return new TellAckStatement(symbolTable, ackId, fromAddressee, fromInstanceId);
+            return new DeliveredStatement(symbolTable, ackId, fromAddressee, fromInstanceId);
         }
 
-        // Parse `'<envelopeId>' unacknowledged by <Addressee>`. Entered with the
-        // current token positioned at the envelope-id string literal. The contextual
-        // keywords 'unacknowledged' and 'by' lex as TokenType.id.
-        private Statement ParseTellUnacknowledgedBody()
+        // Parse `unacknowledged <envelopeId> by <Addressee>`. Entered with the current
+        // token on the lexeme "unacknowledged". The id and the role are EXPRESSIONS, so
+        // the sentence has one canonical form for every verdict this actor journals --
+        // one Action, one stable ActionId, the values travelling as arguments. The
+        // contextual keywords 'unacknowledged' and 'by' lex as TokenType.id.
+        private Statement ParseUndeliveredBody(int[] currLevel)
         {
-            // Already at the envelope id string literal.
-            string envelopeId = lexer.CurrentLexeme().ToString();
-            lexer.Accept(TokenType.stringLit);
+            AstExpression envelopeId = ParseExpression(currLevel);
 
-            if (!(lexer.CurrentToken.Type == TokenType.id && LexemeEqualsIgnoreCase("unacknowledged")))
+            if (!(lexer.CurrentToken.Type == TokenType.id && LexemeEqualsIgnoreCase("to")))
             {
-                throw new LanguageException($"'tell '<id>'' must be followed by 'unacknowledged by', but found '{lexer.CurrentLexeme()}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
+                throw new LanguageException($"'undelivered <id>' must be followed by 'to', but found '{lexer.CurrentLexeme()}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
             }
-            lexer.Accept(TokenType.id); // consume 'unacknowledged'
+            lexer.Accept(TokenType.id); // consume 'to'
 
-            if (!(lexer.CurrentToken.Type == TokenType.id && LexemeEqualsIgnoreCase("by")))
-            {
-                throw new LanguageException($"'tell '<id>' unacknowledged' must be followed by 'by', but found '{lexer.CurrentLexeme()}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
-            }
-            lexer.Accept(TokenType.id); // consume 'by'
+            AstExpression addressee = ParseRoleExpression(currLevel, "'undelivered ... to <Addressee>'");
 
-            if (lexer.CurrentToken.Type != TokenType.id)
-            {
-                throw new LanguageException($"'tell '<id>' unacknowledged by' must be followed by an addressee role identifier, but found token type '{lexer.CurrentToken.Type}' at line {Row()}, column {Column()}.", lexer.CurrentLexeme().ToString(), Row(), Column());
-            }
-            string addressee = lexer.CurrentLexeme().ToString();
-            lexer.Accept(TokenType.id);
-
-            return new TellUnacknowledgedStatement(symbolTable, envelopeId, addressee);
+            return new UndeliveredStatement(symbolTable, envelopeId, addressee);
         }
 
         private bool LexemeEqualsIgnoreCase(string keyword)
@@ -951,6 +1225,101 @@ namespace Puppeteer.EventSourcing.Interpreter
 			}
 			lexer.Accept(TokenType.semicolon);
 			return result;
+		}
+
+		// 'keep' and 'var' are contextual: they open a declaration only at the head of a
+		// statement and only when a name follows them. Anywhere else (a call `keep.Do();`, an
+		// assignment `var = 1;`, a member `obj.Keep()`) they stay ordinary identifiers.
+		private bool IsDeclarationKeyword(out DeclarationKind declarationKind)
+		{
+			ReadOnlySpan<char> lexeme = lexer.CurrentLexeme();
+			if (lexeme.Equals("keep".AsSpan(), StringComparison.OrdinalIgnoreCase))
+			{
+				declarationKind = DeclarationKind.Keep;
+				return true;
+			}
+			if (lexeme.Equals("var".AsSpan(), StringComparison.OrdinalIgnoreCase))
+			{
+				declarationKind = DeclarationKind.Var;
+				return true;
+			}
+			declarationKind = DeclarationKind.Assignment;
+			return false;
+		}
+
+		private Statement ParseDeclarationOrStatement(DeclarationKind declarationKind, int[] currLevel, bool isQuery, bool isCheck)
+		{
+			Id head = new Id(symbolTable, lexer.CurrentLexeme().ToString(), currLevel);
+			string keyword = declarationKind == DeclarationKind.Keep ? "keep" : "var";
+			int keywordRow = Row();
+			int keywordColumn = Column();
+			lexer.Accept(TokenType.id);
+
+			// A word after the keyword is the declared name, even a word the language reserves
+			// elsewhere (`keep in = 1;`): at the head of a statement such words already name
+			// identifiers (see ParseKeywordAsIdentifierStatement), and after `keep`/`var` nothing
+			// but a name can follow.
+			if (!IsWordToken())
+			{
+				AstExpression dot = ContinueDotChain(head, currLevel);
+				return FinishCreateOrCallStatement(dot, currLevel, isQuery, isCheck);
+			}
+
+			string name = lexer.CurrentLexeme().ToString();
+			string enclosingUpgradeName = null;
+			int[] declarationLevel = currLevel;
+			if (declarationKind == DeclarationKind.Keep)
+			{
+				enclosingUpgradeName = KeepPlacement(currLevel, name, keywordRow, keywordColumn);
+				// A slot of puppet memory is visible from its declaration to the end of the
+				// script whatever block declared it, so its Id lives at the script's top level.
+				declarationLevel = Array.Empty<int>();
+			}
+			Id declared = new Id(symbolTable, name, declarationLevel);
+			lexer.Accept();
+
+			if (lexer.CurrentToken.Type != TokenType.assign)
+			{
+				throw new LanguageException($"'{keyword} {name}' must be initialized: expected '=' at line {Row()}, column {Column()}, but found '{lexer.CurrentLexeme()}'.", lexer.CurrentLexeme().ToString(), Row(), Column());
+			}
+			lexer.Accept(TokenType.assign);
+			AstExpression rValue = ParseLogicalExpression(currLevel);
+			lexer.Accept(TokenType.semicolon);
+			return new NewInstanceStatement(symbolTable, declared, rValue, declarationKind, enclosingUpgradeName);
+		}
+
+		private bool IsWordToken()
+		{
+			if (lexer.CurrentToken.Type == TokenType.id) return true;
+			ReadOnlySpan<char> lexeme = lexer.CurrentLexeme();
+			if (lexeme.Length == 0 || !(char.IsLetter(lexeme[0]) || lexeme[0] == '_')) return false;
+			foreach (char c in lexeme)
+			{
+				if (!(char.IsLetterOrDigit(c) || c == '_')) return false;
+			}
+			return true;
+		}
+
+		// A `keep` runs once per perform at the top level of a script, or once in the life of
+		// the puppet at the top level of the body of a top-level upgrade. Anywhere else it
+		// would be conditional (if/else), repeated (foreach), or nested in a block whose scope
+		// says nothing about lifetime, so the shape of puppet memory would depend on which path
+		// ran. Returns the label of the enclosing upgrade, or null at the top level.
+		private string KeepPlacement(int[] currLevel, string name, int row, int column)
+		{
+			// An Eval body is text computed while the script runs, so a slot it declared would
+			// make the shape of puppet memory depend on a runtime value, not on what the script
+			// says. The script that holds the Eval declares the slots the body writes.
+			if (symbolTable.InEvalMode)
+			{
+				throw new LanguageException($"'keep {name}' is not valid inside an Eval body; declare the slot with 'keep' in the script that holds the Eval (line {row}, column {column}).", name, row, column);
+			}
+			if (currLevel.Length == 0) return null;
+			if (topLevelUpgradeBodyLevel != null && ReferenceEquals(currLevel, topLevelUpgradeBodyLevel))
+			{
+				return topLevelUpgradeName;
+			}
+			throw new LanguageException($"'keep {name}' is only valid at the top level of a script or at the top level of the body of a top-level upgrade; inside a block, a branch or a loop it would declare puppet memory conditionally or repeatedly (line {row}, column {column}).", name, row, column);
 		}
 
 		// A contextual keyword (foreach/for/in) sits at a statement head but is not part of
@@ -1067,111 +1436,6 @@ namespace Puppeteer.EventSourcing.Interpreter
 			else
 			{
 				return new PrintStatement(prints);
-			}
-		}
-
-		private Statement ParseExposeStatement(int[] currLevel, bool isQuery, bool isCheck)
-		{
-			if (isQuery) throw new LanguageException($"'expose' is not allowed inside queries (at line {Row()}, column {Column()}). 'expose' persists data and only makes sense in commands.");
-
-			// Skip during rehydration, which re-parses journaled COMMANDS with isCheck
-			// overloaded to mean "don't need output". A replayed command body carries the
-			// output statements it was authored with, so refusing them here would make a
-			// journaled command unreplayable.
-			if (isCheck && !parsingRehydration && currLevel.Length == 0)
-			{
-				throw new LanguageException($"'expose' is not allowed inside 'check' statements (at line {Row()}, column {Column()}).");
-			}
-
-			lexer.Accept();
-
-			ExposeStatementIndividual firstExpose = null;
-			List<ExposeStatementIndividual> exposes = null;
-			HashSet<string> aliasesUsados = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-			while (true)
-			{
-				AstExpression exp = ParseExpression(currLevel);
-
-				if (lexer.CurrentToken.Type == TokenType.@as)
-				{
-					lexer.Accept(TokenType.@as);
-				}
-
-				ReadOnlySpan<char> alias;
-				if (lexer.CurrentToken.Type == TokenType.id)
-				{
-					alias = lexer.CurrentLexeme();
-
-					if (alias.Length > 0 && alias[0] == '@')
-					{
-						throw new LanguageException($"The alias '{alias.ToString()}' in 'expose' cannot start with '@' (at line {Row()}, column {Column()}). 'expose' aliases must be simple identifiers.", alias.ToString(), Row(), Column());
-					}
-
-					string aliasStr = alias.ToString();
-					if (aliasesUsados.Contains(aliasStr))
-					{
-						throw new LanguageException($"The alias '{aliasStr}' is duplicated in the 'expose' statement (at line {Row()}, column {Column()}). Each alias must be unique.", aliasStr, Row(), Column());
-					}
-					aliasesUsados.Add(aliasStr);
-
-					lexer.Accept(TokenType.id);
-				}
-				else if (lexer.CurrentToken.Type == TokenType.stringLit)
-				{
-					alias = lexer.CurrentLexeme();
-
-					if (alias.Length > 0 && alias[0] == '@')
-					{
-						throw new LanguageException($"The alias '{alias.ToString()}' in 'expose' cannot start with '@' (at line {Row()}, column {Column()}). 'expose' aliases must be simple identifiers.", alias.ToString(), Row(), Column());
-					}
-
-					string aliasStr = alias.ToString();
-					if (aliasesUsados.Contains(aliasStr))
-					{
-						throw new LanguageException($"The alias '{aliasStr}' is duplicated in the 'expose' statement (at line {Row()}, column {Column()}). Each alias must be unique.", aliasStr, Row(), Column());
-					}
-					aliasesUsados.Add(aliasStr);
-
-					lexer.Accept(TokenType.stringLit);
-				}
-				else
-				{
-					throw new LanguageException($"Expected an alias for the 'expose' expression '{exp.ToString()}' at line {Row()}, column {Column()}, but found '{lexer.CurrentToken.Type}'.", lexer.CurrentLexeme().ToString(), Row(), Column());
-				}
-
-				var expose = new ExposeStatementIndividual(exp, alias.ToString());
-
-				if (firstExpose == null)
-				{
-					firstExpose = expose;
-				}
-				else
-				{
-					if (exposes == null) exposes = new List<ExposeStatementIndividual>() { firstExpose };
-					exposes.Add(expose);
-				}
-
-				if (lexer.CurrentToken.Type == TokenType.comma)
-				{
-					lexer.Accept(TokenType.comma);
-					continue;
-				}
-				else
-				{
-					break;
-				}
-			}
-
-			lexer.Accept(TokenType.semicolon);
-
-			if (exposes == null)
-			{
-				return firstExpose;
-			}
-			else
-			{
-				return new ExposeStatement(exposes);
 			}
 		}
 
@@ -1402,7 +1666,15 @@ namespace Puppeteer.EventSourcing.Interpreter
         // The token still carries its original lexeme, so the word round-trips unchanged.
         private static bool IsUsableAsIdentifier(TokenType type)
         {
-            return type == TokenType.id || type == TokenType.FOREACH || type == TokenType.IN;
+            // 'remember' / 'until' / 'while' joined the reserved words with the attention
+            // mechanism; a domain method or property may already carry one of those names
+            // (`root.Remember(...)`), and a member name after '.' is never the statement.
+            return type == TokenType.id
+                || type == TokenType.FOREACH
+                || type == TokenType.IN
+                || type == TokenType.remember
+                || type == TokenType.until
+                || type == TokenType.@while;
         }
 
         private void AcceptAsIdentifier()
@@ -1895,7 +2167,7 @@ namespace Puppeteer.EventSourcing.Interpreter
 
 		private AstExpression ParseNumber()
 		{
-			AstExpression result = new LiteralNumber(int.Parse(lexer.CurrentLexeme()));
+			AstExpression result = new LiteralNumber(int.Parse(lexer.CurrentLexeme(), NumberStyles.Integer, CultureInfo.InvariantCulture));
 			lexer.Accept();
 			return result;
 		}

@@ -377,11 +377,6 @@ namespace Puppeteer.EventSourcing.Interpreter
 							CurrentToken = new Token(TokenType.print, input.LexemeStart, input.LexemeEnd);
 							return;
 						}
-						else if (currentOriginalString.Equals("EXPOSE".AsSpan(), StringComparison.OrdinalIgnoreCase))
-						{
-							CurrentToken = new Token(TokenType.expose, input.LexemeStart, input.LexemeEnd);
-							return;
-						}
 						else if (currentOriginalString.Equals("AS".AsSpan(), StringComparison.OrdinalIgnoreCase))
 						{
 							CurrentToken = new Token(TokenType.@as, input.LexemeStart, input.LexemeEnd);
@@ -451,9 +446,60 @@ namespace Puppeteer.EventSourcing.Interpreter
 							CurrentToken = new Token(TokenType.upgrade, input.LexemeStart, input.LexemeEnd);
 							return;
 						}
-						else if (currentOriginalString.Equals("TELL".AsSpan(), StringComparison.OrdinalIgnoreCase))
+						else if (currentOriginalString.Equals("DELIVERED".AsSpan(), StringComparison.OrdinalIgnoreCase))
+					{
+						// `delivered <id> to <Addressee>[(<instance>)];` -- the origin's record that
+						// what it said reached whom it addressed. It says nothing about what the
+						// hearer then did with it: that belongs to the hearer.
+						CurrentToken = new Token(TokenType.delivered, input.LexemeStart, input.LexemeEnd);
+						return;
+					}
+					else if (currentOriginalString.Equals("UNDELIVERED".AsSpan(), StringComparison.OrdinalIgnoreCase))
+					{
+						// The exact negation, written by the origin about its own utterance when its
+						// transport reports it could not deliver. The hearer never says this.
+						CurrentToken = new Token(TokenType.undelivered, input.LexemeStart, input.LexemeEnd);
+						return;
+					}
+					else if (currentOriginalString.Equals("TELLS".AsSpan(), StringComparison.OrdinalIgnoreCase))
+					{
+						// `tells to <Name>;` -- the actor declaring whom it speaks to. Third person
+						// where the act itself is imperative: `tell` does, `tells` says what this
+						// actor does. Like 'remember', the parser re-reads it as a plain identifier
+						// when it is not followed by 'to', so scripts authored before the word was
+						// reserved keep parsing.
+						CurrentToken = new Token(TokenType.tells, input.LexemeStart, input.LexemeEnd);
+						return;
+					}
+					else if (currentOriginalString.Equals("TELL".AsSpan(), StringComparison.OrdinalIgnoreCase))
 						{
 							CurrentToken = new Token(TokenType.tell, input.LexemeStart, input.LexemeEnd);
+							return;
+						}
+						else if (currentOriginalString.Equals("REMEMBER".AsSpan(), StringComparison.OrdinalIgnoreCase))
+						{
+							// The attention mechanism's statement-level keyword, `remember (...) { ... }`.
+							// Promoted to a formal TokenType to mirror 'tell'. Like 'foreach', the parser
+							// re-reads it as a plain identifier when it is not followed by '(' so scripts
+							// authored before the word was reserved keep parsing.
+							CurrentToken = new Token(TokenType.remember, input.LexemeStart, input.LexemeEnd);
+							return;
+						}
+						else if (currentOriginalString.Equals("UNTIL".AsSpan(), StringComparison.OrdinalIgnoreCase))
+						{
+							// Trailing clause of `remember`: `until (<condition>);`. At the head of a
+							// statement it has no construct of its own, so the parser reinterprets it
+							// as an identifier (same treatment as 'in').
+							CurrentToken = new Token(TokenType.until, input.LexemeStart, input.LexemeEnd);
+							return;
+						}
+						else if (currentOriginalString.Equals("WHILE".AsSpan(), StringComparison.OrdinalIgnoreCase))
+						{
+							// Trailing clause of `remember`: `while (<condition>);`. Deliberately NOT a
+							// loop: the body of the DSL has no unbounded loop, and `remember` is how an
+							// open-ended process is expressed without one — many short acts, never one
+							// long act. Reinterpreted as an identifier at statement head, like 'until'.
+							CurrentToken = new Token(TokenType.@while, input.LexemeStart, input.LexemeEnd);
 							return;
 						}
 						else if (currentOriginalString.Equals("DEFINE".AsSpan(), StringComparison.OrdinalIgnoreCase))

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
@@ -22,19 +23,50 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 		private StringBuilder sink;
 		private bool needsComma;
 		private bool inForIteration;
-		private Stack<StringBuilder> levels;
-		private Stack<bool> nestedInForIteration;
-		private Stack<bool> nestedNeedsComma;
+		private int contentStart;
+		private Stack<CollectionLevel> levels;
 
-		private static readonly CultureInfo USculture = new CultureInfo("en-US");
-
-		static JsonFormatter()
+		// A collection renders in place: its content is written into the sink
+		// right after the content of its parent, and each level only remembers
+		// where it began. Rolling back an empty collection truncates the sink to
+		// that offset. The levels never copy the document, so the cost of
+		// opening a collection does not grow with what was rendered before it.
+		private readonly struct CollectionLevel
 		{
-			CultureInfo.DefaultThreadCurrentCulture = USculture;
-			CultureInfo.DefaultThreadCurrentUICulture = USculture;
+			internal CollectionLevel(int headerStart, int parentContentStart, bool savedNeedsComma, bool savedInForIteration, bool headerWritten)
+			{
+				HeaderStart = headerStart;
+				ParentContentStart = parentContentStart;
+				SavedNeedsComma = savedNeedsComma;
+				SavedInForIteration = savedInForIteration;
+				HeaderWritten = headerWritten;
+			}
+
+			internal int HeaderStart { get; }
+			internal int ParentContentStart { get; }
+			internal bool SavedNeedsComma { get; }
+			internal bool SavedInForIteration { get; }
+			internal bool HeaderWritten { get; }
 		}
 
+		private const string FractionalFormat = "0.######################";
+		private const string DateFormat = "MM/dd/yyyy";
+		private const string DateTimeFormat = "MM/dd/yyyy HH:mm:ss";
+		private const string GeneralDateTimeFormat = "M/d/yyyy h:mm:ss tt";
+
+
+		// Every rendering below names InvariantCulture. The formats this sink emits
+		// are defined by the framework, so they cannot be left to whichever culture
+		// the host happens to run under -- and the previous arrangement, assigning a
+		// named culture to DefaultThreadCurrent*Culture from a static constructor,
+		// paid for that determinism twice over: it reached out of the framework to
+		// re-decide the whole process's culture as a side effect of loading a type,
+		// and it made the engine unable to start on a runtime built without
+		// globalization data, where the named culture does not exist.
+
 		// ── Pool lifecycle ─────────────────────────────────────────────────
+
+		public string MediaType => "application/json";
 
 		public IOutputFormatter CreateNew() => new JsonFormatter();
 
@@ -43,9 +75,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			sink = null;
 			needsComma = false;
 			inForIteration = false;
+			contentStart = 0;
 			levels?.Clear();
-			nestedInForIteration?.Clear();
-			nestedNeedsComma?.Clear();
 		}
 
 		public bool CollapseEmptyToString => true;
@@ -57,6 +88,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 		public void BeginDocument(StringBuilder sink)
 		{
 			this.sink = sink;
+			contentStart = sink.Length;
 			sink.Append('{');
 			needsComma = false;
 			inForIteration = false;
@@ -71,24 +103,25 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 
 		public void BeginCollection()
 		{
-			if (levels == null)
-			{
-				levels = new Stack<StringBuilder>();
-				nestedInForIteration = new Stack<bool>();
-				nestedNeedsComma = new Stack<bool>();
-			}
-			// Preserve legacy mechanic from Output.PushState +
-			// InitializeFreshState: snapshot a COPY of current sink onto
-			// the stack, then reset the existing sink to a fresh "{".
-			// The same StringBuilder reference stays in `sink`; only its
-			// content is shuffled across the stack.
-			var snapshot = new StringBuilder();
-			snapshot.Append(sink);
-			levels.Push(snapshot);
-			nestedInForIteration.Push(inForIteration);
-			nestedNeedsComma.Push(needsComma);
+			OpenLevel(headerWritten: false, sink.Length);
+		}
 
-			sink.Clear();
+		public void BeginCollection(ReadOnlySpan<char> collectionName)
+		{
+			int headerStart = sink.Length;
+			if (needsComma) sink.Append(',');
+			sink.Append('"');
+			WriteAlias(collectionName);
+			sink.Append('"').Append(':').Append('[');
+			OpenLevel(headerWritten: true, headerStart);
+		}
+
+		private void OpenLevel(bool headerWritten, int headerStart)
+		{
+			levels ??= new Stack<CollectionLevel>();
+			levels.Push(new CollectionLevel(headerStart, contentStart, needsComma, inForIteration, headerWritten));
+
+			contentStart = sink.Length;
 			sink.Append('{');
 			inForIteration = false;
 			needsComma = false;
@@ -96,32 +129,46 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 
 		public void EndCollection(ReadOnlySpan<char> collectionName)
 		{
-			if (sink.Length > 1)
+			CollectionLevel level = levels.Pop();
+			int innerLength = sink.Length - contentStart;
+
+			if (innerLength <= 1)
 			{
-				// Capture inner content, pop snapshot, merge as
-				// "collectionName":[inner] into the restored sink.
-				var innerContent = new StringBuilder();
-				innerContent.Append(sink);
-				sink.Clear();
-				sink.Append(levels.Pop());
-				inForIteration = nestedInForIteration.Pop();
-				needsComma = nestedNeedsComma.Pop();
-				WritePair(collectionName, innerContent);
+				// Empty for-block: nothing it wrote survives, header included.
+				sink.Remove(level.HeaderStart, sink.Length - level.HeaderStart);
+				needsComma = level.SavedNeedsComma;
+			}
+			else if (level.HeaderWritten)
+			{
+				sink.Append(']');
+				needsComma = true;
 			}
 			else
 			{
-				// Empty for-block — just pop and discard.
-				sink.Clear();
-				sink.Append(levels.Pop());
-				inForIteration = nestedInForIteration.Pop();
-				needsComma = nestedNeedsComma.Pop();
+				// Opened without its name: the header goes in front of the
+				// content, so the content moves once, through a pooled buffer.
+				char[] inner = ArrayPool<char>.Shared.Rent(innerLength);
+				try
+				{
+					sink.CopyTo(contentStart, inner, 0, innerLength);
+					sink.Remove(level.HeaderStart, sink.Length - level.HeaderStart);
+					needsComma = level.SavedNeedsComma;
+					WritePair(collectionName, inner.AsSpan(0, innerLength));
+				}
+				finally
+				{
+					ArrayPool<char>.Shared.Return(inner);
+				}
 			}
+
+			contentStart = level.ParentContentStart;
+			inForIteration = level.SavedInForIteration;
 		}
 
 		public void BeginCollectionItem()
 		{
 			inForIteration = true;
-			if (sink.Length > 1)
+			if (sink.Length - contentStart > 1)
 			{
 				sink.Append(',').Append('{');
 			}
@@ -130,7 +177,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 
 		public void EndCollectionItem()
 		{
-			if (sink.Length > 1)
+			if (sink.Length - contentStart > 1)
 			{
 				bool emptyIteration =
 					sink[sink.Length - 2] == ',' &&
@@ -163,7 +210,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			if (needsComma) sink.Append(',');
 			sink.Append('"');
 			EscapeString(name);
-			sink.Append('"').Append(':').Append(value);
+			sink.Append('"').Append(':');
+			AppendInvariant(value);
 			needsComma = true;
 		}
 
@@ -172,7 +220,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			if (needsComma) sink.Append(',');
 			sink.Append('"');
 			EscapeString(name);
-			sink.Append('"').Append(':').Append(value);
+			sink.Append('"').Append(':');
+			AppendInvariant(value);
 			needsComma = true;
 		}
 
@@ -182,9 +231,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			sink.Append('"');
 			EscapeString(name);
 			sink.Append('"').Append(':');
-			var strValue = value.ToString("0.######################");
-			sink.Append(strValue);
-			if (strValue.IndexOf('.') == -1) sink.Append(".0");
+			AppendFractional(value);
 			needsComma = true;
 		}
 
@@ -194,9 +241,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			sink.Append('"');
 			EscapeString(name);
 			sink.Append('"').Append(':');
-			var strValue = value.ToString("0.######################");
-			sink.Append(strValue);
-			if (strValue.IndexOf('.') == -1) sink.Append(".0");
+			AppendFractional(value);
 			needsComma = true;
 		}
 
@@ -225,10 +270,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			sink.Append('"');
 			EscapeString(name);
 			sink.Append('"').Append(':').Append('"');
-			if (value.Hour == 0 && value.Minute == 0 && value.Second == 0)
-				sink.Append(value.ToString("MM/dd/yyyy"));
-			else
-				sink.Append(value.ToString("MM/dd/yyyy HH:mm:ss"));
+			AppendDate(value);
 			sink.Append('"');
 			needsComma = true;
 		}
@@ -254,7 +296,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			foreach (var value in values)
 			{
 				if (needsCommaArr) sink.Append(',');
-				sink.Append(value);
+				AppendInvariant(value);
 				needsCommaArr = true;
 			}
 			sink.Append(']');
@@ -271,7 +313,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			foreach (var value in values)
 			{
 				if (needsCommaArr) sink.Append(',');
-				sink.Append(value);
+				AppendInvariant(value);
 				needsCommaArr = true;
 			}
 			sink.Append(']');
@@ -288,7 +330,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			foreach (var value in values)
 			{
 				if (needsCommaArr) sink.Append(',');
-				sink.Append(value);
+				AppendInvariant(value);
 				needsCommaArr = true;
 			}
 			sink.Append(']');
@@ -305,7 +347,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			foreach (var value in values)
 			{
 				if (needsCommaArr) sink.Append(',');
-				sink.Append(value);
+				AppendInvariant(value);
 				needsCommaArr = true;
 			}
 			sink.Append(']');
@@ -365,15 +407,10 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			{
 				if (needsCommaArr) sink.Append(',');
 				sink.Append('"');
-				if (value.Hour == 0 && value.Minute == 0 && value.Second == 0)
-				{
-					sink.Append(value.ToString("MM/dd/yyyy"));
-				}
-				else
-				{
-					sink.Append(value.ToString("MM/dd/yyyy HH:mm:ss"));
-				}
-				sink.Append(value);   // preserve legacy double-emit (see comment above)
+				AppendDate(value);
+				// Same bytes as before, now named: this second copy used to render
+				// through the ambient culture the engine pinned process-wide.
+				AppendInvariant(value, GeneralDateTimeFormat);
 				sink.Append('"');
 				needsCommaArr = true;
 			}
@@ -393,15 +430,15 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 				if (needsCommaArr) sink.Append(',');
 				if (value is int intValue)
 				{
-					sink.Append(value);
+					AppendInvariant(intValue);
 				}
 				else if (value is double doubleValue)
 				{
-					sink.Append(doubleValue);
+					AppendInvariant(doubleValue);
 				}
 				else if (value is decimal decimalValue)
 				{
-					sink.Append(decimalValue);
+					AppendInvariant(decimalValue);
 				}
 				else if (value is string stringValue)
 				{
@@ -411,14 +448,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 				}
 				else if (value is DateTime dateTimeValue)
 				{
-					if (dateTimeValue.Hour == 0 && dateTimeValue.Minute == 0 && dateTimeValue.Second == 0)
-					{
-						sink.Append(dateTimeValue.ToString("MM/dd/yyyy"));
-					}
-					else
-					{
-						sink.Append(dateTimeValue.ToString("MM/dd/yyyy HH:mm:ss"));
-					}
+					AppendDate(dateTimeValue);
 				}
 				else if (value is bool boolValue)
 				{
@@ -433,7 +463,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 					// material would be the material authoring the projection.
 					Type elementType = value.GetType();
 					if (!ProjectionLeaf.IsLeaf(elementType)) throw ProjectionLeaf.MaterialReachedTheSink(elementType);
-					sink.Append(value.ToString());
+					sink.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
 				}
 				needsCommaArr = true;
 			}
@@ -585,72 +615,106 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 
 		// ── Private helpers ────────────────────────────────────────────────
 
+		// EscapeString rewrites the quote, the backslash and every char for which
+		// char.IsControl holds (U+0000-U+001F and U+007F-U+009F). The runs between
+		// them are appended as one span each. The scan is scalar on purpose: the
+		// names and values a document carries are short, and a vectorized search
+		// over a set with non-ASCII members costs more to set up than it saves.
 		private void EscapeString(ReadOnlySpan<char> value)
 		{
-			foreach (char c in value)
+			int runStart = 0;
+			for (int i = 0; i < value.Length; i++)
 			{
-				switch (c)
-				{
-					case '\\':
-						sink.Append('\\');
-						sink.Append('\\');
-						break;
-					case '"':
-						sink.Append('\\');
-						sink.Append('"');
-						break;
-					case '\b':
-						sink.Append("\\b");
-						break;
-					case '\f':
-						sink.Append("\\f");
-						break;
-					case '\n':
-						sink.Append("\\n");
-						break;
-					case '\r':
-						sink.Append("\\r");
-						break;
-					case '\t':
-						sink.Append("\\t");
-						break;
-					default:
-						if (char.IsControl(c))
-						{
-							sink.Append("\\u");
-							sink.Append(((int)c).ToString("x4"));
-						}
-						else
-						{
-							sink.Append(c);
-						}
-						break;
-				}
+				char c = value[i];
+				if (c >= ' ' && c != '"' && c != '\\' && (c < '\u007F' || c > '\u009F')) continue;
+				if (i > runStart) sink.Append(value.Slice(runStart, i - runStart));
+				AppendEscaped(c);
+				runStart = i + 1;
+			}
+			if (runStart < value.Length) sink.Append(value.Slice(runStart));
+		}
+
+		private void AppendEscaped(char c)
+		{
+			switch (c)
+			{
+				case '\\':
+					sink.Append('\\');
+					sink.Append('\\');
+					break;
+				case '"':
+					sink.Append('\\');
+					sink.Append('"');
+					break;
+				case '\b':
+					sink.Append("\\b");
+					break;
+				case '\f':
+					sink.Append("\\f");
+					break;
+				case '\n':
+					sink.Append("\\n");
+					break;
+				case '\r':
+					sink.Append("\\r");
+					break;
+				case '\t':
+					sink.Append("\\t");
+					break;
+				default:
+					sink.Append("\\u");
+					AppendInvariant((int)c, "x4");
+					break;
 			}
 		}
 
 		private void WriteAlias(ReadOnlySpan<char> alias)
 		{
-			foreach (char c in alias)
+			int runStart = 0;
+			for (int i = 0; i < alias.Length; i++)
 			{
-				switch (c)
-				{
-					case '\\':
-						sink.Append('\\');
-						sink.Append('\\');
-						break;
-					case '"':
-						sink.Append('\\');
-						sink.Append('"');
-						break;
-					default:
-						sink.Append(c);
-						break;
-				}
+				char c = alias[i];
+				if (c != '"' && c != '\\') continue;
+				if (i > runStart) sink.Append(alias.Slice(runStart, i - runStart));
+				sink.Append('\\').Append(c);
+				runStart = i + 1;
+			}
+			if (runStart < alias.Length) sink.Append(alias.Slice(runStart));
+		}
+
+		// The renderings below format into a stack buffer and append the span,
+		// so a leaf costs no intermediate string. A value whose rendering does
+		// not fit the buffer falls back to ToString with the same format.
+		private void AppendInvariant<T>(T value, string format = null) where T : struct, ISpanFormattable
+		{
+			Span<char> buffer = stackalloc char[32];
+			if (value.TryFormat(buffer, out int written, format, CultureInfo.InvariantCulture))
+			{
+				sink.Append(buffer.Slice(0, written));
+			}
+			else
+			{
+				sink.Append(value.ToString(format, CultureInfo.InvariantCulture));
 			}
 		}
 
-		private void WritePair(ReadOnlySpan<char> alias, StringBuilder text)
+		private void AppendFractional<T>(T value) where T : struct, ISpanFormattable
+		{
+			Span<char> buffer = stackalloc char[64];
+			ReadOnlySpan<char> text = value.TryFormat(buffer, out int written, FractionalFormat, CultureInfo.InvariantCulture)
+				? buffer.Slice(0, written)
+				: value.ToString(FractionalFormat, CultureInfo.InvariantCulture);
+			sink.Append(text);
+			if (text.IndexOf('.') == -1) sink.Append(".0");
+		}
+
+		private void AppendDate(DateTime value)
+		{
+			bool midnight = value.Hour == 0 && value.Minute == 0 && value.Second == 0;
+			AppendInvariant(value, midnight ? DateFormat : DateTimeFormat);
+		}
+
+		private void WritePair(ReadOnlySpan<char> alias, ReadOnlySpan<char> text)
 		{
 			if (needsComma) sink.Append(',');
 			sink.Append('"');
@@ -667,7 +731,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			sink.Append('"');
 			EscapeString(alias);
 			sink.Append('"').Append(':');
-			sink.Append(value.ToString());
+			sink.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
 			needsComma = true;
 		}
 	}

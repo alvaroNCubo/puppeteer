@@ -37,6 +37,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			Program evalProgram = parser.ParseEval(currLevel, isQuery, isCheck);
 			evalProgram.ExternalDeclarations = this.Program.Declarations;
 			evalProgram.Parameters = this.Program.Parameters;
+			evalProgram.ValidateDeclarationsAgainstPuppetMemory(evalProgram.Parameters);
 			evalProgram.SolveReferences(evalProgram.Parameters, withStaticValidation: false);
 			evalProgram.SetContextInfo();
 			string result = evalProgram.Execute();

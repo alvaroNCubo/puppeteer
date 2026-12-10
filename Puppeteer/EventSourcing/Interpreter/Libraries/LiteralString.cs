@@ -14,6 +14,10 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 
 		private readonly string value;
 
+		// The literal text itself, for a caller that must decide how to RENDER it
+		// rather than what it evaluates to -- a name position writes it bare.
+		internal string Value => value;
+
 		internal LiteralString(string value)
 		{
 			this.value = value;
@@ -46,17 +50,17 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 
 		internal static void Write(StringBuilder output, string value, DatabaseType databaseType)
 		{
-			// The four branches share the same invariant: the Lexer
-			// (ProcessStringLiteral) only recognizes \' and \\ as escape
-			// sequences inside a '...' literal. The MySQL branch previously emitted
-			// the inner ' unescaped (reported bug), and SQLServer additionally did not
-			// duplicate the \. MySQL/SQLServer are unified to the same canonical
-			// format that IN_MEMORY/FileSystem already used for the apostrophe.
-			// The handling of \ is preserved per branch so as not to break the
-			// historical format that the Parameters tests already pinned.
+			// One canonical encoding for every backend: \' and \\ are the only escape
+			// sequences inside a '...' literal, both for the Lexer/Parser (script text)
+			// and for Parameters.LoadArguments (argument blobs). The backslash MUST be
+			// escaped too, otherwise the encoding is not invertible: a value ending in \
+			// would be written as \' (an escaped quote, so the literal never closes) and a
+			// value holding \\ would read back as a single \. The readers decode exactly
+			// these two sequences, so write -> read is the identity on any string.
 			if (value == null) throw new ArgumentNullException(nameof(value));
 
-			if (databaseType == DatabaseType.MySQL || databaseType == DatabaseType.SQLServer)
+			if (databaseType == DatabaseType.MySQL || databaseType == DatabaseType.SQLServer
+				|| databaseType == DatabaseType.IN_MEMORY || databaseType == DatabaseType.FileSystem || databaseType == DatabaseType.PlainText)
 			{
 				output.Append('\'');
 				foreach (char c in value)
@@ -68,23 +72,6 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 							break;
 						case '\\':
 							output.Append('\\').Append('\\');
-							break;
-						default:
-							output.Append(c);
-							break;
-					}
-				}
-				output.Append('\'');
-			}
-			else if (databaseType == DatabaseType.IN_MEMORY || databaseType == DatabaseType.FileSystem || databaseType == DatabaseType.PlainText)
-			{
-				output.Append('\'');
-				foreach (char c in value)
-				{
-					switch (c)
-					{
-						case '\'':
-							output.Append('\\').Append('\'');
 							break;
 						default:
 							output.Append(c);

@@ -79,7 +79,7 @@ namespace Puppeteer
 	/// Destination for the <b>ephemeral push channel</b> (the implementation arm
 	/// of Paper 9 / "distributed observation"). A domain or host adapter
 	/// implements this to carry a projection over a transport — a SignalR hub, a
-	/// Kora mini-hub, a webhook, etc. Puppeteer stays transport-agnostic: it only
+	/// Stage mini-hub, a webhook, etc. Puppeteer stays transport-agnostic: it only
 	/// knows this interface and <see cref="PushDocument"/>.
 	///
 	/// <para>

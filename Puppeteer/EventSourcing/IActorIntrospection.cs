@@ -13,8 +13,8 @@ namespace Puppeteer.EventSourcing
 	//
 	// Read-only by contract: writing to the journal goes through the
 	// invocation surface (Perform / Tell), never through here. That asymmetry
-	// enables the shadow mode of the AI-native CLI — introspection over a
-	// shadow can never mutate the primary's journal even if the AI tries.
+	// is what lets an AI inspect an actor: introspection can never mutate the
+	// journal even if the AI tries.
 	//
 	// Stage 1 (signed 2026-05-31): a single verb ShowEntry. Range / Find /
 	// Describe arrive in later steps of the AI-native CLI.
@@ -34,8 +34,6 @@ namespace Puppeteer.EventSourcing
 		// Script:     script
 		// Invocation: actionId, arguments
 		// Define:     actionId, define
-		//
-		// exposeData appears only when present in the record.
 		string ShowEntry(long entryId);
 
 		// Returns the current Define entry for an actionId, formatted as
@@ -236,12 +234,11 @@ namespace Puppeteer.EventSourcing
 		// are parameters that appear in the results ([$variable:type]). The
 		// classes ([_:Class], Class(...)) must exist in the actor's LibraryAssemblies.
 		//
-		// Minimal side effect: the first invocation with a given pattern creates an entry
-		// (formattedReaction -> reactionId) in the DiaryStorage persistent reactions
-		// registry. Re-invocations of the SAME pattern reuse that id (idempotency
-		// by name). The internal name uses a hash of the pattern — it does not pollute
-		// the ShowReactions enumeration because the temp reaction is NOT added to the
-		// actor's C# registry.
+		// No side effect on the actor or its storage: the query runs as a dry match, so
+		// it is neither added to the actor's reactions (ShowReactions never lists it)
+		// nor registered in the DiaryStorage reactions registry, and it persists no
+		// checkpoint. Re-invoking the same pattern over the same journal therefore
+		// yields the same result on every backend, including the persistent ones.
 		//
 		// Toon shape:
 		//

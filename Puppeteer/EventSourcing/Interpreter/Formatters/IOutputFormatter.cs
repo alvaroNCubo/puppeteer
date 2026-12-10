@@ -25,6 +25,10 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 	/// </summary>
 	public interface IOutputFormatter
 	{
+		// The media type of the documents this formatter writes, so a host can label the
+		// rendered output (an HTTP Content-Type) without knowing the formatter.
+		string MediaType { get; }
+
 		// ── Pool lifecycle ─────────────────────────────────────────────────
 		// Framework-controlled, never developer-invoked.
 
@@ -55,11 +59,19 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 		//     [more iterations ...]
 		//   EndCollection(collectionName)
 		//
-		// Today the DSL only knows collectionName at the close site (legacy
-		// CloseForEach(alias) signature). itemName propagation is deferred to a
-		// future phase (XmlFormatter may need it).
+		// The DSL knows collectionName when it opens the for-block and passes it
+		// to BeginCollection(collectionName); it passes it again at the close
+		// site. itemName propagation is deferred to a future phase
+		// (XmlFormatter may need it).
 
 		void BeginCollection();
+
+		// A formatter that can write the collection's header before its items
+		// overrides this overload and avoids buffering the collection's
+		// content until EndCollection. The default ignores the name here and
+		// relies on the one EndCollection receives.
+		void BeginCollection(ReadOnlySpan<char> collectionName) => BeginCollection();
+
 		void EndCollection(ReadOnlySpan<char> collectionName);
 		void BeginCollectionItem();
 		void EndCollectionItem();

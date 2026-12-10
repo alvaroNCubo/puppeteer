@@ -1,7 +1,6 @@
 using Puppeteer.EventSourcing.Interpreter.Formatters;
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Text;
 using System.Threading;
 
@@ -29,16 +28,12 @@ namespace Puppeteer.EventSourcing.Interpreter
 		private StringBuilder sink;
 		private IOutputFormatter formatter;
 		private List<Tuple<string, string>> ewis;
-
-		private static readonly CultureInfo USculture = new CultureInfo("en-US");
+		private RentedOutput capture;
 
 		private static readonly IOutputFormatter DefaultPrototype = new JsonFormatter();
 
 		private Output(bool withOutput)
 		{
-			CultureInfo.DefaultThreadCurrentCulture = USculture;
-			CultureInfo.DefaultThreadCurrentUICulture = USculture;
-
 			this.writeOutput = withOutput;
 
 			if (writeOutput)
@@ -126,7 +121,7 @@ namespace Puppeteer.EventSourcing.Interpreter
 			// Install the active formatter (if any) — mirrors ExecutionOutputPool.Rent.
 			// The compiled-mode path (Program.ExecuteExpression) rents an Output
 			// directly (no ExecutionOutput wrapper), so without this call the
-			// FormatterContext push from StageV2.PerformQry / PerformCmd would not
+			// FormatterContext push from StageManagerV2.PerformQry / PerformCmd would not
 			// reach the renderer and output would always fall back to default JSON.
 			result.InstallFormatter(Formatters.FormatterContext.Active);
 			return result;
@@ -155,6 +150,7 @@ namespace Puppeteer.EventSourcing.Interpreter
 
 		internal void Clear()
 		{
+			forEachTurns = 0;
 			if (writeOutput)
 			{
 				formatter.Reset();
@@ -182,11 +178,32 @@ namespace Puppeteer.EventSourcing.Interpreter
 			}
 		}
 
+		// ── Turn ledger (the act's iteration budget) ───────────────────────
+		//
+		// An Output is rented per execution and returned when it ends, so it is
+		// the one object whose lifetime IS the act's — which is what a budget
+		// spanning every loop of the act needs. The count is charged once per
+		// loop, against the size of the sequence snapshot the loop will walk,
+		// so nesting accumulates (an inner loop charges again on each opening)
+		// and a turn itself costs nothing to police. ForEachRuntime owns the
+		// policy; this only keeps the tally.
+
+		private long forEachTurns;
+
+		internal long ForEachTurns => forEachTurns;
+
+		internal void AddForEachTurns(long turns)
+		{
+			if (turns < 0) throw new LanguageException($"{nameof(AddForEachTurns)} cannot charge a negative number of turns ({turns}).");
+			forEachTurns += turns;
+		}
+
 		// ── Collection (foreach-block) ─────────────────────────────────────
 
-		internal void OpenForEach()
+		internal void OpenForEach(string alias)
 		{
-			if (writeOutput) formatter.BeginCollection();
+			ArgumentNullException.ThrowIfNull(alias);
+			if (writeOutput) formatter.BeginCollection(alias.AsSpan());
 		}
 
 		internal void CloseForEach(string alias)
@@ -391,6 +408,43 @@ namespace Puppeteer.EventSourcing.Interpreter
 		internal void Append(string stream, int startIndex, int count)
 		{
 			if (writeOutput) formatter.RawSplice(stream, startIndex, count);
+		}
+
+		// ── Materialize — the document as a string, or into a rented buffer ──
+		//
+		// The compiled body and the interpreter both end by materializing the
+		// document. With a capture installed the document is copied into the
+		// caller's pooled buffer instead of becoming a string, and the returned
+		// string is empty. The capture is installed and released by whoever
+		// rented this Output, around one execution; Clear does not touch it
+		// because the compiled body starts by clearing.
+
+		internal void InstallCapture(RentedOutput target)
+		{
+			ArgumentNullException.ThrowIfNull(target);
+			if (capture != null) throw new LanguageException("An Output already captures into another document.");
+			capture = target;
+		}
+
+		internal void ReleaseCapture()
+		{
+			capture = null;
+		}
+
+		internal string Materialize()
+		{
+			if (capture == null) return ToString();
+
+			if (!writeOutput)
+			{
+				capture.FillEmpty();
+			}
+			else
+			{
+				bool collapses = formatter.CollapseEmptyToString && sink.Length == 2 && sink[0] == '{' && sink[1] == '}';
+				capture.Fill(sink, collapses ? 0 : sink.Length);
+			}
+			return string.Empty;
 		}
 
 		// ── ToString — preserve legacy "{}" → "" collapse ──────────────────

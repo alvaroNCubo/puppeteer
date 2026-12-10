@@ -9,14 +9,6 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 	class LiteralDecimal : AstExpression
 	{
 		private readonly decimal value;
-		private static NumberFormatInfo customFormat;
-
-		static LiteralDecimal()
-		{
-			CultureInfo original = CultureInfo.GetCultureInfo("en-US");
-			customFormat = (NumberFormatInfo)original.NumberFormat.Clone();
-			customFormat.NumberDecimalSeparator = ".";
-		}
 
 		internal LiteralDecimal(decimal value)
 		{
@@ -45,7 +37,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 
 		internal override void write(StringBuilder result, DatabaseType databaseType)
 		{
-			string text = value.ToString("0.######################");
+			// The canonical text is journaled and re-parsed on replay, so the separator
+			// it carries is the language's '.', named here, and not the host culture's.
+			string text = value.ToString("0.######################", CultureInfo.InvariantCulture);
 			result.Append(text);
 			if (text.IndexOf('.') == -1) result.Append(".0");
 		}

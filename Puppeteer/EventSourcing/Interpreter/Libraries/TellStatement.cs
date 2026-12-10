@@ -1,6 +1,7 @@
 using Puppeteer.EventSourcing.Follower;
 using Puppeteer.Tell;
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq.Expressions;
 using System.Text;
@@ -27,6 +28,70 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		}
 
 		private protected SymbolTable SymbolTable => symbolTable;
+
+		// A name or id position renders to text for the journal and the wire. The
+		// framework passes these as string parameters, so this is normally the identity;
+		// the conversion covers a literal an author wrote in another primitive type.
+		private protected static string AsText(object value)
+		{
+			return value == null ? null : value as string ?? Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture);
+		}
+
+		// Write is the inverse of Parse, and Parse reads a bare word in a name position
+		// as the NAME. So a literal name renders bare -- `to Loyalty`, not `to 'Loyalty'`
+		// -- while anything else renders as the expression it is, which is how the
+		// framework's own sentences come out as `@parameter`. A literal that would not
+		// lex back as an identifier keeps its quotes, since bare is not a form it could
+		// be read back from.
+		// A name position holds a TERM, and what the term means cannot be decided when it
+		// is parsed: the language absorbs the '@' sigil as a legibility alias, so `@role`
+		// and `role` reach the parser identically. Resolution decides instead -- if
+		// something by that name is in scope, the word REFERS to it; if nothing is, the
+		// word IS the name. That is why the framework's own `from @addressee` yields the
+		// role it was invoked with, while an author's `to Loyalty` still means Loyalty.
+		private protected string ResolveNamePosition(AstExpression name)
+		{
+			if (name is Id id)
+			{
+				// A declared addressee IS its name, whatever else happens to be in scope. This
+				// is the whole practical worth of the declaration: without it, an author who
+				// happens to hold a variable named like a role would have their sentence quietly
+				// change meaning.
+				if (SymbolTable.IsDeclaredAddressee(id.Name)) return id.Name;
+
+				Parameters source = Program?.Parameters;
+				if (source != null && source.ContainsParameter(id.Name)) return AsText(source[id.Name].GetValue());
+				if (id.IsParameter || id.IsGlobalVariable) return AsText(id.Execute());
+				return id.Name;
+			}
+			return AsText(ResolveArgValue(name));
+		}
+
+		private protected static void WriteNamePosition(StringBuilder result, AstExpression name, DatabaseType databaseType)
+		{
+			if (name is Id id && IsBareName(id.Name))
+			{
+				result.Append(id.Name);
+				return;
+			}
+			if (name is LiteralString literal && IsBareName(literal.Value))
+			{
+				result.Append(literal.Value);
+				return;
+			}
+			name.write(result, databaseType);
+		}
+
+		private static bool IsBareName(string value)
+		{
+			if (string.IsNullOrEmpty(value)) return false;
+			if (!char.IsLetter(value[0]) && value[0] != '_') return false;
+			for (int i = 1; i < value.Length; i++)
+			{
+				if (!char.IsLetterOrDigit(value[i]) && value[i] != '_') return false;
+			}
+			return true;
+		}
 
 		internal override Expression ExecuteExpression(ParameterExpression parametersParam, ParameterExpression outputParam)
 		{
@@ -64,34 +129,22 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				throw new LanguageException("Tell statement attempted to execute without an ActorHandler reachable from the SymbolTable. This is a framework wiring error — file an issue.");
 			}
 
-			// Shadow isolation (S1): a shadow produces zero external effect, so it
-			// does not require a configured Transport. The tell still runs its match
-			// and builds the envelope (journaled in the shadow's own storage), but
-			// the envelope is dropped at the drain step (ActorHandler PerformCmd) and
-			// never delivered to the real receiver.
-			if (symbolTable.ActorHandler.IsShadow) return;
-
 			if (symbolTable.ActorHandler.Transport == null)
 			{
 				throw new LanguageException("Tell statement attempted to execute on an actor without a configured Transport. Set actor.Handler.Transport before issuing 'tell' statements (or remove the statement from the script).");
 			}
 		}
 
-		// Tell is a Reaction-Action-only statement. Cross-actor causation is a
-		// consequence of an intra-actor event observed by a Reaction, not a
-		// command/query primitive. Allowing `tell` from PerformCommand / PerformQuery
-		// would let any caller dispatch outbound traffic outside the observer
-		// pattern — breaking the discipline that makes the journal a faithful catalog
-		// of what the actor decided to say. Run inside a Reaction's
-		// .Causation.Continue(...) body or remove the statement.
-		private protected void EnsureInReactionAction()
-		{
-			if (!symbolTable.ActorHandler.InReactionAction)
-			{
-				throw new LanguageException("'tell' is only valid inside the .Causation.Continue(...) Action of a Reaction. It cannot be issued from a top-level PerformCommand, PerformCheckThenCommand, or PerformQuery — cross-actor dispatch must be observed by a Reaction over an intra-actor event. Move the tell into a Reaction's .Causation.Continue(...) body, or remove it from this script.");
-			}
-		}
-
+		// Where a `tell` may be authored is decided by the plane it runs in, not by
+		// who reached it. A tell enqueues an envelope on the actor and journals the
+		// sentence that says what the actor decided to say, so it belongs wherever
+		// the actor may change: the body of a command, whether that command was
+		// invoked directly or is a Reaction's Causation continuation. It is refused
+		// in the read-only planes — a query and a check evaluate the actor without
+		// changing it, and a check runs twice (once unlocked, once under the write
+		// lock), so a tell there would dispatch on a speculative reading. Those two
+		// refusals are static, in Parser.ParseTellStatement.
+		//
 		// Records the originating entry id for an envelope id so the ack-side elision
 		// can find this tell when the matching ack arrives. Also marks the entry as
 		// single-tell-eligible when the program contains exactly one TellStatement —
@@ -276,13 +329,17 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 	}
 
 	// The assertive `tell`:
-	//   tell <Message> [with <v1, v2, ...>] to <Addressee>[('<instanceId>')] [once <idExpr>];
+	//   tell <Message> [with <v1, v2, ...>] to <Addressee>[(<c1>[, <c2>, ...])] [once <idExpr>];
 	//
 	// <Message> is a fact the sender lived, named in ITS OWN vocabulary (never the
 	// receiver's verb). The `with` values are the payload and deduce the typed
 	// signature of the message-action (reusing V2 Action journaling). `to <Addressee>`
-	// is the hearer (a logical role); the optional ('<instanceId>') is a specific
-	// instance the sender can name. Per-utterance identity defaults to the content
+	// is the hearer (a logical role); the optional (<c1>, ...) names a specific
+	// instance in the HEARER'S coordinates — one for a flat id, one per dimension for
+	// a hearer whose address has several. The sender carries them and never opens
+	// them: how they collapse to the hearer's key is the hearer's Formation, which
+	// only deployment knows (see TellEnvelope.AddresseeCoordinates).
+	// Per-utterance identity defaults to the content
 	// hash of (message, addressee, instance, ordered values); the optional `once`
 	// EXPRESSION pins it to an author-chosen key for an idempotent utterance.
 	//
@@ -295,10 +352,24 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 	// string-valued expression (once 'reward-' + @order) composes the two.
 	internal sealed class AssertiveTellStatement : TellStatement
 	{
-		internal string MessageName { get; }
+		// The message name and the addressee role are TERMS, not text captured at parse
+		// time. A bare word in either position still means the name itself; what changes
+		// is that the value now reaches the matcher through this utterance's INVOCATION,
+		// the way every other captured value does, instead of being lifted out of the
+		// definition's text. That is what lets a pattern correlate a role across two
+		// seeks -- `to $destino` then `from $destino` -- reading one plane, not two.
+		internal AstExpression MessageNameExpression { get; }
+		internal AstExpression AddresseeExpression { get; }
+
+		// Resolved the way a `with` arg is, not by bare Execute(): a captured @parameter
+		// is read BY NAME from the live Parameters, because pattern preparation runs
+		// outside the binding that Id.Execute() would need.
+		internal string MessageName => ResolveNamePosition(MessageNameExpression);
+		internal string Addressee => ResolveNamePosition(AddresseeExpression);
+
 		internal AstExpression[] WithArgs { get; }
-		internal string Addressee { get; }
-		internal AstExpression AddresseeInstanceId { get; }
+		// The hearer's coordinates, in order. Empty for a role-only tell.
+		internal AstExpression[] AddresseeCoordinates { get; }
 		// Optional `once <expr>`. When present, the per-utterance identity IS the value
 		// the expression evaluates to (content does NOT enter the identity), so N
 		// utterances under the same resolved key collapse to one commitment. A literal
@@ -306,32 +377,134 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		// Null → content-hash identity.
 		internal AstExpression OnceExpression { get; }
 
-		internal AssertiveTellStatement(SymbolTable symbolTable, string messageName, AstExpression[] withArgs, string addressee, AstExpression addresseeInstanceId, AstExpression onceExpression)
+		internal AssertiveTellStatement(SymbolTable symbolTable, AstExpression messageName, AstExpression[] withArgs, AstExpression addressee, AstExpression[] addresseeCoordinates, AstExpression onceExpression)
 			: base(symbolTable)
 		{
-			ArgumentException.ThrowIfNullOrWhiteSpace(messageName);
+			ArgumentNullException.ThrowIfNull(messageName);
 			ArgumentNullException.ThrowIfNull(withArgs);
-			ArgumentException.ThrowIfNullOrWhiteSpace(addressee);
+			ArgumentNullException.ThrowIfNull(addressee);
+			ArgumentNullException.ThrowIfNull(addresseeCoordinates);
 
-			MessageName = messageName;
+			MessageNameExpression = messageName;
 			WithArgs = withArgs;
-			Addressee = addressee;
-			AddresseeInstanceId = addresseeInstanceId;
+			AddresseeExpression = addressee;
+			AddresseeCoordinates = addresseeCoordinates;
 			OnceExpression = onceExpression;
 		}
 
 		// The `once` expression's identifiers must be reachable by reference
 		// resolution so a captured `@parameter` inside it binds to the per-event value
-		// (the same treatment the reaction action gives its parameters). Only the
-		// `once` subtree is exposed — the `with` args and addressee instance keep their
-		// established behavior of being read BY NAME from Program.Parameters, never
-		// bound for Id.Execute() (see ResolveArgValue). Forwarding just this new node
-		// lets `once 'reward-' + @order` evaluate while leaving all existing paths
-		// untouched. The base Visit performs the self type-match against the visitor.
+		// (the same treatment the reaction action gives its parameters). The two name
+		// positions are exposed for the same reason, now that they are expressions, and
+		// so is the addressee instance: an instance composed over a capture
+		// (`to Addressee('node-' + @tag)`) can only evaluate if its identifiers are
+		// bound, and a subtree hidden from resolution left them undefined, so only a
+		// literal instance could be addressed. The `with` args are exposed for the same
+		// reason: in a command body they are expressions of that body -- a local, a call
+		// over an @parameter, arithmetic -- and an identifier hidden from resolution was
+		// never bound, so it failed as an undefined variable after the act was journaled.
+		// A bare captured @parameter is still read BY NAME from Program.Parameters (see
+		// ResolveArgValue). The base Visit performs the self type-match against the visitor.
 		internal override void Visit(ASTVisitor v)
 		{
 			base.Visit(v);
+			MessageNameExpression.Visit(v);
+			for (int i = 0; i < WithArgs.Length; i++)
+			{
+				WithArgs[i].Visit(v);
+			}
+			AddresseeExpression.Visit(v);
+			for (int i = 0; i < AddresseeCoordinates.Length; i++)
+			{
+				AddresseeCoordinates[i].Visit(v);
+			}
 			OnceExpression?.Visit(v);
+		}
+
+		// The coordinates resolve the way the `once` identity does: a bare captured
+		// `@parameter` is read by name from the live Parameters (pattern preparation
+		// runs outside the binding Id.Execute() needs), and any other expression
+		// evaluates over the bound captures. Empty when no instance is named.
+		private object[] ResolveAddresseeCoordinates()
+		{
+			object[] values = new object[AddresseeCoordinates.Length];
+			for (int i = 0; i < values.Length; i++)
+			{
+				values[i] = ResolveArgValue(AddresseeCoordinates[i]);
+			}
+			return values;
+		}
+
+		// The instance as THIS actor renders it: the value itself for a single
+		// coordinate (exactly what it always was, so journaled identities do not move),
+		// and RenderCoordinates for several. Null when no instance is named.
+		private static object InstanceOf(object[] coordinates)
+		{
+			if (coordinates.Length == 0) return null;
+			if (coordinates.Length == 1) return coordinates[0];
+			return RenderCoordinates(coordinates);
+		}
+
+		// A coordinate that evaluated to null names nobody. A single one keeps its
+		// historical meaning (no instance); among several it is an address with a hole.
+		private void RequireCompleteCoordinates(object[] coordinates)
+		{
+			if (coordinates.Length < 2) return;
+			for (int i = 0; i < coordinates.Length; i++)
+			{
+				if (coordinates[i] == null)
+					throw new LanguageException($"'tell {MessageName} to {Addressee}(...)': coordinate {i} evaluated to null. An addressee is named by every one of its coordinates; none of them may be null.");
+			}
+		}
+
+		// The sender's own rendering of an addressee named by several coordinates. It
+		// is the input of the utterance's content identity, the instance its recovery
+		// record keeps, and the instance the acknowledgement echoes, so it must be
+		// deterministic and injective: strings are quoted and escaped, so a comma or a
+		// quote inside a coordinate cannot make two different tuples render alike, and
+		// every other value renders in the invariant culture (a DateTime by its own
+		// calendar components, never by its Kind). It is NOT the hearer's key — this
+		// actor does not know the hearer's Formation; a transport that does resolves
+		// the typed coordinates instead.
+		internal static string RenderCoordinates(object[] coordinates)
+		{
+			ArgumentNullException.ThrowIfNull(coordinates);
+			StringBuilder rendered = new StringBuilder();
+			for (int i = 0; i < coordinates.Length; i++)
+			{
+				if (i > 0) rendered.Append(", ");
+				switch (coordinates[i])
+				{
+					case null:
+						rendered.Append("null");
+						break;
+					case string text:
+						rendered.Append('\'');
+						foreach (char c in text)
+						{
+							if (c == '\'' || c == '\\') rendered.Append('\\');
+							rendered.Append(c);
+						}
+						rendered.Append('\'');
+						break;
+					case bool flag:
+						rendered.Append(flag ? "true" : "false");
+						break;
+					case DateTime date:
+						rendered.Append(date.ToString("yyyy-MM-ddTHH:mm:ss.FFFFFFF", CultureInfo.InvariantCulture));
+						break;
+					case Enum member:
+						rendered.Append(member.ToString());
+						break;
+					case IFormattable formattable:
+						rendered.Append(formattable.ToString(null, CultureInfo.InvariantCulture));
+						break;
+					default:
+						rendered.Append(coordinates[i].ToString());
+						break;
+				}
+			}
+			return rendered.ToString();
 		}
 
 		// Resolve the `once` expression to the per-utterance identity string. Mirrors
@@ -359,19 +532,59 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		// Register this outbound tell as a script-side ScriptTellStatement so the
 		// matcher (PatternMatcher) can compare it against TellPatternNode entries in
 		// the Reaction's pattern. Argument expressions are resolved to their values
-		// here — same contract the matcher uses for ScriptMethodCall.
+		// here — same contract the matcher uses for ScriptMethodCall: matching is
+		// static, so only a literal or a parameter yields a value. Any other `with`
+		// argument (a local, a call, arithmetic) is an expression of the body whose
+		// value exists only while the body runs, and reaches the matcher as a typed
+		// placeholder. A content-hashed identity folds every value, so it is unknown
+		// to the matcher when any of them is.
 		internal override void PreparePatternMatching(PatternListNode patternAst, ref int position)
 		{
-			object instanceValue = EvaluateExpr(AddresseeInstanceId);
+			object instanceValue = InstanceOf(ResolveAddresseeCoordinates());
 			object[] withValues = new object[WithArgs.Length];
+			bool payloadKnown = true;
 			for (int i = 0; i < WithArgs.Length; i++)
 			{
-				withValues[i] = ResolveArgValue(WithArgs[i]);
+				withValues[i] = ResolvePatternArgValue(WithArgs[i]);
+				if (withValues[i] is TypedValuePlaceholder) payloadKnown = false;
 			}
 			string envelopeId = OnceExpression != null
 				? ResolveOnceIdentity()
-				: FormatContentHash(ComputeContentHash(MessageName, Addressee, instanceValue, WithArgs));
+				: payloadKnown ? FormatContentHash(ComputeContentHash(MessageName, Addressee, instanceValue, withValues)) : null;
 			patternAst.RegisterTellStatement(MessageName, Addressee, instanceValue, withValues, envelopeId, position++);
+		}
+
+		private object ResolvePatternArgValue(AstExpression arg)
+		{
+			if (arg is Id id)
+			{
+				Parameters source = Program?.Parameters;
+				if (source != null && source.ContainsParameter(id.Name)) return source[id.Name].GetValue();
+			}
+			return AstExpression.ExtractArgumentValues(new[] { arg })[0];
+		}
+
+		private object[] ResolveWithArgValues()
+		{
+			object[] values = new object[WithArgs.Length];
+			for (int i = 0; i < WithArgs.Length; i++)
+			{
+				values[i] = ResolveArgValue(WithArgs[i]);
+			}
+			return values;
+		}
+
+		// An utterance to a name this actor never declared is the actor contradicting
+		// itself: it says it speaks to someone it never said it speaks to. That is a
+		// claim about its OWN conduct, so refusing it is legitimate -- and it is the only
+		// thing the declaration can check, since whether the addressee exists is the
+		// transport's to discover, never this actor's to assert.
+		private void RequireDeclaredAddressee()
+		{
+			string role = Addressee;
+			if (SymbolTable.IsDeclaredAddressee(role)) return;
+
+			throw new LanguageException($"This actor tells '{role}', which it never declared it addresses. Declare it first with `tells to {role};` -- ordinarily inside an upgrade, so the cast is an act in the journal and replay rebuilds it.");
 		}
 
 		// Build the outbound envelope for this utterance. Used by both the live branch
@@ -380,7 +593,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		// `with` VALUES resolve from Program.Parameters, which replay has already loaded
 		// with the journaled invocation arguments — so a replay-built envelope carries
 		// the same payload the live one did.
-		private TellEnvelope BuildEnvelope(string envelopeId, object instanceValue)
+		private TellEnvelope BuildEnvelope(string envelopeId, object instanceValue, object[] coordinates)
 		{
 			return new TellEnvelope(
 				Id: envelopeId,
@@ -395,43 +608,61 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				CausalEventId: SymbolTable.CurrentCausationCausalEventId,
 				ReactionName: SymbolTable.CurrentCausationReactionName,
 				Check: SymbolTable.CurrentCausationCheck,
-				Values: CollectWithValues(WithArgs));
+				Values: CollectWithValues(WithArgs),
+				AddresseeCoordinates: instanceValue == null ? null : coordinates);
 		}
 
 		internal override void Execute(ExecutionOutput output)
 		{
+			// The actor may only address what it declared it addresses, on BOTH paths.
+			// Replay satisfies this by construction -- it applies entries in order, so the
+			// declaration that preceded an utterance is in effect when the utterance is
+			// re-applied, and a later withdrawal has not happened yet. Checking it here is
+			// therefore free, and it turns a permissive skip into an invariant: a journal
+			// that fails it has been corrupted or edited by hand, and silence would be worse.
+			RequireDeclaredAddressee();
+
 			// Replay short-circuit: mark the dedup entry so live executes after recovery
 			// are no-ops, and retain the full envelope for a possible red-black takeover
 			// re-delivery — but do NOT enqueue it to PendingTells: the transport must not
 			// see ghost messages from rehydration. The retained envelope is delivered only
 			// if a takeover (UnlockAndRunAlive, primary) finds the tell still pending.
+			// An utterance the actor already made is a no-op here exactly as it is on the
+			// live path below, so replay registers the same utterances the live run did.
 			if (SymbolTable.RecoveringState)
 			{
-				object instanceValueReplay = EvaluateExpr(AddresseeInstanceId);
+				object[] coordinatesReplay = ResolveAddresseeCoordinates();
+				RequireCompleteCoordinates(coordinatesReplay);
+				object instanceValueReplay = InstanceOf(coordinatesReplay);
 				if (OnceExpression != null)
 				{
 					string onceIdReplay = ResolveOnceIdentity();
+					if (SymbolTable.IsExplicitTellApplied(onceIdReplay)) return;
 					SymbolTable.MarkExplicitTellApplied(onceIdReplay);
+					SymbolTable.NoteExplicitActUtterance(onceIdReplay);
 					RegisterTellEntryForElision(onceIdReplay);
 					RegisterTellRecoveryInfo(onceIdReplay, Addressee, instanceValueReplay);
-					SymbolTable.RegisterReissueEnvelope(onceIdReplay, BuildEnvelope(onceIdReplay, instanceValueReplay));
+					SymbolTable.RegisterReissueEnvelope(onceIdReplay, BuildEnvelope(onceIdReplay, instanceValueReplay, coordinatesReplay));
 				}
 				else
 				{
-					long hashReplay = ComputeContentHash(MessageName, Addressee, instanceValueReplay, WithArgs);
+					long hashReplay = ComputeContentHash(MessageName, Addressee, instanceValueReplay, ResolveWithArgValues());
+					if (SymbolTable.IsImplicitTellApplied(hashReplay)) return;
 					string envelopeIdReplay = FormatContentHash(hashReplay);
 					SymbolTable.MarkImplicitTellApplied(hashReplay);
+					SymbolTable.NoteImplicitActUtterance(envelopeIdReplay, hashReplay);
 					RegisterTellEntryForElision(envelopeIdReplay);
 					RegisterTellRecoveryInfo(envelopeIdReplay, Addressee, instanceValueReplay);
-					SymbolTable.RegisterReissueEnvelope(envelopeIdReplay, BuildEnvelope(envelopeIdReplay, instanceValueReplay));
+					SymbolTable.RegisterReissueEnvelope(envelopeIdReplay, BuildEnvelope(envelopeIdReplay, instanceValueReplay, coordinatesReplay));
 				}
 				return;
 			}
 
-			EnsureInReactionAction();
 			EnsureTransportConfigured();
 
-			object instanceValue = EvaluateExpr(AddresseeInstanceId);
+			object[] coordinates = ResolveAddresseeCoordinates();
+			RequireCompleteCoordinates(coordinates);
+			object instanceValue = InstanceOf(coordinates);
 
 			// Explicit branch — developer wrote `once <expr>`. Identity IS the value the
 			// expression evaluates to for THIS event (a captured @parameter varies per
@@ -441,22 +672,24 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				string onceId = ResolveOnceIdentity();
 				if (SymbolTable.IsExplicitTellApplied(onceId)) return;
 
-				TellEnvelope envelopeOnce = BuildEnvelope(onceId, instanceValue);
+				TellEnvelope envelopeOnce = BuildEnvelope(onceId, instanceValue, coordinates);
 
 				SymbolTable.MarkExplicitTellApplied(onceId);
+				SymbolTable.NoteExplicitActUtterance(onceId);
 				SymbolTable.EnqueuePendingTell(envelopeOnce);
 				RegisterTellEntryForElision(onceId);
 				return;
 			}
 
 			// Default branch — content-hash identity over the values.
-			long hash = ComputeContentHash(MessageName, Addressee, instanceValue, WithArgs);
+			long hash = ComputeContentHash(MessageName, Addressee, instanceValue, ResolveWithArgValues());
 			if (SymbolTable.IsImplicitTellApplied(hash)) return;
 
 			string envelopeId = FormatContentHash(hash);
-			TellEnvelope envelope = BuildEnvelope(envelopeId, instanceValue);
+			TellEnvelope envelope = BuildEnvelope(envelopeId, instanceValue, coordinates);
 
 			SymbolTable.MarkImplicitTellApplied(hash);
+			SymbolTable.NoteImplicitActUtterance(envelopeId, hash);
 			SymbolTable.EnqueuePendingTell(envelope);
 			RegisterTellEntryForElision(envelopeId);
 		}
@@ -465,7 +698,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		// message name, addressee, addressee instance, and the ordered `with` values.
 		// Returns the same long for the same logical utterance across runs, so distinct
 		// events hash distinctly and a true re-utterance hashes identically.
-		private long ComputeContentHash(string messageName, string addressee, object instanceValue, AstExpression[] withArgs)
+		private static long ComputeContentHash(string messageName, string addressee, object instanceValue, object[] withValues)
 		{
 			long h = FNV_OFFSET_BASIS;
 			h = FoldString(h, messageName);
@@ -473,10 +706,10 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			h = FoldString(h, addressee);
 			h = FoldSeparator(h);
 			h = FoldValue(h, instanceValue);
-			for (int i = 0; i < withArgs.Length; i++)
+			for (int i = 0; i < withValues.Length; i++)
 			{
 				h = FoldSeparator(h);
-				h = FoldValue(h, ResolveArgValue(withArgs[i]));
+				h = FoldValue(h, withValues[i]);
 			}
 			return h;
 		}
@@ -486,7 +719,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			if (WasFiltered) return;
 			if (tabs > 0) result.Append(GenerateTabs(tabs));
 			result.Append("tell ");
-			result.Append(MessageName);
+			WriteNamePosition(result, MessageNameExpression, databaseType);
 			if (WithArgs.Length > 0)
 			{
 				result.Append(" with ");
@@ -497,11 +730,15 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				}
 			}
 			result.Append(" to ");
-			result.Append(Addressee);
-			if (AddresseeInstanceId != null)
+			WriteNamePosition(result, AddresseeExpression, databaseType);
+			if (AddresseeCoordinates.Length > 0)
 			{
 				result.Append("(");
-				AddresseeInstanceId.write(result, databaseType);
+				for (int i = 0; i < AddresseeCoordinates.Length; i++)
+				{
+					if (i > 0) result.Append(", ");
+					AddresseeCoordinates[i].write(result, databaseType);
+				}
 				result.Append(")");
 			}
 			if (OnceExpression != null)
@@ -514,31 +751,47 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 	}
 
 	// Framework-emitted journal sentence (never user-authored):
-	//   tell ack '<id>' from <Addressee>[('<instanceId>')];
+	//   delivered '<id>' to <Addressee>[('<instanceId>')];
 	// Recorded in A's journal when the transport delivers an acknowledgement from the
 	// addressee. `<id>` is the utterance's content identity; `from <Addressee>` names
 	// the logical hearer that acknowledged — both things A can truthfully say.
-	internal sealed class TellAckStatement : TellStatement
+	internal sealed class DeliveredStatement : TellStatement
 	{
-		internal string AckId { get; }
-		internal string FromAddressee { get; }
+		internal AstExpression AckIdExpression { get; }
+		internal AstExpression FromAddresseeExpression { get; }
 		internal AstExpression FromAddresseeInstanceId { get; }
 
-		internal TellAckStatement(SymbolTable symbolTable, string ackId, string fromAddressee, AstExpression fromAddresseeInstanceId)
+		internal string AckId => AsText(ResolveArgValue(AckIdExpression));
+		internal string FromAddressee => ResolveNamePosition(FromAddresseeExpression);
+
+		internal DeliveredStatement(SymbolTable symbolTable, AstExpression ackId, AstExpression fromAddressee, AstExpression fromAddresseeInstanceId)
 			: base(symbolTable)
 		{
-			ArgumentException.ThrowIfNullOrWhiteSpace(ackId);
-			ArgumentException.ThrowIfNullOrWhiteSpace(fromAddressee);
+			ArgumentNullException.ThrowIfNull(ackId);
+			ArgumentNullException.ThrowIfNull(fromAddressee);
 
-			AckId = ackId;
-			FromAddressee = fromAddressee;
+			AckIdExpression = ackId;
+			FromAddresseeExpression = fromAddressee;
 			FromAddresseeInstanceId = fromAddresseeInstanceId;
 		}
 
+		// The id and the role reach the matcher as VALUES read from this invocation's
+		// arguments, the way every other act's captures do — not as literals lifted from
+		// the sentence's text.
 		internal override void PreparePatternMatching(PatternListNode patternAst, ref int position)
 		{
 			object fromInstanceValue = EvaluateExpr(FromAddresseeInstanceId);
-			patternAst.RegisterTellAckStatement(AckId, FromAddressee, fromInstanceValue, position++);
+			patternAst.RegisterDeliveredStatement(AckId, FromAddressee, fromInstanceValue, position++);
+		}
+
+		// ReferencesSolver walks the AST through the visitor: an Id it never sees is never
+		// marked a parameter and fails at execution as an undefined variable.
+		internal override void Visit(ASTVisitor v)
+		{
+			base.Visit(v);
+			AckIdExpression.Visit(v);
+			FromAddresseeExpression.Visit(v);
+			FromAddresseeInstanceId?.Visit(v);
 		}
 
 		internal override void Execute(ExecutionOutput output)
@@ -563,20 +816,41 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				return;
 			}
 
-			// Live path: `tell ack` is never authored by user code. Acks enter the
-			// journal exclusively through the transport's RegisterAckHandler callback
-			// in ActorHandler.HandleAckEnvelope.
-			throw new LanguageException("'tell ack' is journaled by the ack handler of the transport, not by user code. It cannot be issued from a script (PerformCommand, PerformQuery, or a Reaction's .Causation.Continue(...) body). Remove the 'tell ack' statement from the script.");
+			// Live path: the framework's own emission, through HandleAckEnvelope. It does
+			// here exactly what the replay branch above does, so the two converge on one
+			// piece of code — which is what replay re-performing an act is supposed to
+			// mean. A script that forges the sentence is still refused: the gate is only
+			// raised by the ack handler.
+			if (SymbolTable.DeliveredIngestionInProgress)
+			{
+				string liveAckId = AckId;
+				SymbolTable.MarkTellEnvelopeIdAcked(liveAckId);
+
+				long liveAckEntryId = Program?.EntryId ?? 0;
+				if (liveAckEntryId > 0
+					&& SymbolTable.TryLookupTellEntryId(liveAckId, out long liveTellEntryId)
+					&& SymbolTable.IsSingleTellEntry(liveTellEntryId)
+					&& SymbolTable.ActorHandler != null)
+				{
+					// The ack entry is written only after this statement runs, so its marker
+					// waits until that write succeeded: a marker naming an entry the journal
+					// never received would elide whatever act later takes that EntryId.
+					SymbolTable.ActorHandler.DeferTellPairElision(liveTellEntryId, liveAckEntryId);
+				}
+				return;
+			}
+
+			throw new LanguageException("'delivered' is journaled by the ack handler of the transport, not by user code. It cannot be issued from a script (PerformCommand, PerformQuery, or a Reaction's .Causation.Continue(...) body). Remove the 'delivered' statement from the script.");
 		}
 
 		internal override void Write(StringBuilder result, int tabs, DatabaseType databaseType)
 		{
 			if (WasFiltered) return;
 			if (tabs > 0) result.Append(GenerateTabs(tabs));
-			result.Append("tell ack '");
-			result.Append(AckId);
-			result.Append("' from ");
-			result.Append(FromAddressee);
+			result.Append("delivered ");
+			AckIdExpression.write(result, databaseType);
+			result.Append(" to ");
+			WriteNamePosition(result, FromAddresseeExpression, databaseType);
 			if (FromAddresseeInstanceId != null)
 			{
 				result.Append("(");
@@ -588,53 +862,149 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 	}
 
 	// Framework-emitted journal sentence (never user-authored):
-	//   tell '<id>' unacknowledged by <Addressee>;
+	//   undelivered @envelopeId to @addressee;
+	// ONE canonical text for every verdict this actor will ever journal, with the
+	// values as arguments -- so the Action is minted once and each later verdict is
+	// an invocation of it, read through its arguments like any other act.
 	// The terminal NON-acknowledgement verdict, the failure-side counterpart of
-	// `tell ack`: together they make the journal self-sufficient about the FATE of
+	// `delivered`: together they make the journal self-sufficient about the FATE of
 	// every issued tell. It is LOGICAL — A asserts the absence of an acknowledgement
 	// from the addressee, a thing A can truthfully say. Which transport testified
 	// (and why: dead-letter vs exhausted retries) is provenance for telemetry, never
 	// the journal. Recorded by the transport's failure handler / the recovery pass.
-	internal sealed class TellUnacknowledgedStatement : TellStatement
+	// `tells to <Name>;` -- the actor declaring an addressee it speaks to.
+	//
+	// It is a DECLARATION in the strict sense: saying it makes it so, because the
+	// speaker has authority over the fact. An actor may say whom IT addresses; it may
+	// not say who exists, which is why the sentence carries a name and nothing else --
+	// no shape, no arity, no types. Those describe the addressee's own structure, and
+	// that is not this actor's to assert. Whatever stands between brackets at the
+	// point of utterance is handed to the transport as written; the transport is what
+	// decides which subject it denotes.
+	//
+	// It STATES the cast, it does not add to it: `tells to B, C;` says the actor
+	// addresses exactly B and C, and `tells to ;` says it addresses no one. Withdrawing
+	// an addressee is therefore the same sentence said again without it -- one
+	// construct, no inverse to invent, and a reader sees the whole cast at each
+	// declaration. The empty form needs no word of its own: an empty list read from a
+	// truncated script is a parse error, and an interpolation that produces one is
+	// caught loudly at the next utterance, which then addresses a name the actor no
+	// longer declares.
+	//
+	// The tense carries the force: `tell` is the act, `tells` is the standing
+	// disposition. Ordinarily written inside an `upgrade`, so it happens once and is
+	// dated; a declaration made at runtime is the same sentence in an ordinary
+	// command. Either way it lands in the journal, so replay rebuilds the cast and
+	// does not depend on host configuration to read the actor's own sentences back.
+	internal sealed class TellsToStatement : TellStatement
 	{
-		internal string EnvelopeIdLiteral { get; }
-		internal string Addressee { get; }
+		internal IReadOnlyList<string> AddresseeNames { get; }
 
-		internal TellUnacknowledgedStatement(SymbolTable symbolTable, string envelopeId, string addressee)
+		internal TellsToStatement(SymbolTable symbolTable, IReadOnlyList<string> addresseeNames)
 			: base(symbolTable)
 		{
-			ArgumentException.ThrowIfNullOrWhiteSpace(envelopeId);
-			ArgumentException.ThrowIfNullOrWhiteSpace(addressee);
-
-			EnvelopeIdLiteral = envelopeId;
-			Addressee = addressee;
+			ArgumentNullException.ThrowIfNull(addresseeNames);
+			AddresseeNames = addresseeNames;
 		}
 
+		// Replay and the live path do the same thing, because the declaration has no
+		// effect beyond itself: it records whom this actor addresses.
 		internal override void Execute(ExecutionOutput output)
 		{
-			// Replay path: rebuild the TERMINAL not-acknowledged dedup state so a later
-			// recovery pass does not re-query the transport for an envelope whose fate
-			// the journal already records. Idempotent.
-			if (SymbolTable.RecoveringState)
-			{
-				SymbolTable.MarkTellEnvelopeIdNotDelivered(EnvelopeIdLiteral);
-				return;
-			}
-
-			// Live path: never authored by user code — non-acknowledgement verdicts
-			// enter the journal exclusively through the transport's failure handler
-			// (ActorHandler.HandleTellFailure) or the post-rehydration recovery pass.
-			throw new LanguageException("'tell ... unacknowledged by' is journaled by the transport's failure handler / recovery pass, not by user code. It cannot be issued from a script (PerformCommand, PerformQuery, or a Reaction's .Causation.Continue(...) body). Remove the statement from the script.");
+			SymbolTable.StateDeclaredAddressees(AddresseeNames);
 		}
 
 		internal override void Write(StringBuilder result, int tabs, DatabaseType databaseType)
 		{
 			if (WasFiltered) return;
 			if (tabs > 0) result.Append(GenerateTabs(tabs));
-			result.Append("tell '");
-			result.Append(EnvelopeIdLiteral);
-			result.Append("' unacknowledged by ");
-			result.Append(Addressee);
+			result.Append("tells to ");
+			for (int i = 0; i < AddresseeNames.Count; i++)
+			{
+				if (i > 0) result.Append(", ");
+				result.Append(AddresseeNames[i]);
+			}
+			result.Append(";");
+		}
+	}
+
+	internal sealed class UndeliveredStatement : TellStatement
+	{
+		internal AstExpression EnvelopeIdExpression { get; }
+		internal AstExpression AddresseeExpression { get; }
+
+		internal string EnvelopeId => AsText(ResolveArgValue(EnvelopeIdExpression));
+		internal string Addressee => ResolveNamePosition(AddresseeExpression);
+
+		internal UndeliveredStatement(SymbolTable symbolTable, AstExpression envelopeId, AstExpression addressee)
+			: base(symbolTable)
+		{
+			ArgumentNullException.ThrowIfNull(envelopeId);
+			ArgumentNullException.ThrowIfNull(addressee);
+
+			EnvelopeIdExpression = envelopeId;
+			AddresseeExpression = addressee;
+		}
+
+		// Both children must reach the visitor. A statement that hides a child from the
+		// visitor hides it from reference resolution too, and the parameters this
+		// sentence carries would then never be marked as parameters at all.
+		internal override void Visit(ASTVisitor v)
+		{
+			base.Visit(v);
+			EnvelopeIdExpression.Visit(v);
+			AddresseeExpression.Visit(v);
+		}
+
+		internal override void Execute(ExecutionOutput output)
+		{
+			// Replay and the framework's own live emission do the same work, so the two
+			// paths cannot drift: rebuild the TERMINAL not-acknowledged state so a later
+			// recovery pass does not re-query the transport about an envelope whose fate
+			// the journal already records. Idempotent.
+			if (SymbolTable.RecoveringState || SymbolTable.UndeliveredIngestionInProgress)
+			{
+				RecordTerminalVerdict();
+				return;
+			}
+
+			// Live path: never authored by user code — non-acknowledgement verdicts
+			// enter the journal exclusively through the transport's failure handler
+			// (ActorHandler.HandleTellFailure) or the post-rehydration recovery pass.
+			throw new LanguageException("'undelivered' is journaled by the transport's failure handler / recovery pass, not by user code. It cannot be issued from a script (PerformCommand, PerformQuery, or a Reaction's .Causation.Continue(...) body). Remove the statement from the script.");
+		}
+
+		// Register the verdict so a Reaction can observe it. The id and the role reach the
+		// matcher as VALUES read from this invocation's arguments, the way every other
+		// capture does -- which is what lets the origin react to its own utterance having
+		// gone unanswered.
+		internal override void PreparePatternMatching(PatternListNode patternAst, ref int position)
+		{
+			string envelopeId = EnvelopeId;
+			string addressee = Addressee;
+			if (string.IsNullOrWhiteSpace(envelopeId) || string.IsNullOrWhiteSpace(addressee)) return;
+			patternAst.RegisterUndeliveredStatement(envelopeId, addressee, position++);
+		}
+
+		// Terminal-fate precedence: delivered wins over not-delivered. The rule lives in
+		// the sentence rather than in the caller's lock, so it holds on replay too --
+		// a verdict that lost a race with an acknowledgement cannot flip it later.
+		private void RecordTerminalVerdict()
+		{
+			string envelopeId = EnvelopeId;
+			if (string.IsNullOrEmpty(envelopeId)) return;
+			if (SymbolTable.IsTellEnvelopeIdAcked(envelopeId)) return;
+			SymbolTable.MarkTellEnvelopeIdUndelivered(envelopeId);
+		}
+
+		internal override void Write(StringBuilder result, int tabs, DatabaseType databaseType)
+		{
+			if (WasFiltered) return;
+			if (tabs > 0) result.Append(GenerateTabs(tabs));
+			result.Append("undelivered ");
+			EnvelopeIdExpression.write(result, databaseType);
+			result.Append(" to ");
+			WriteNamePosition(result, AddresseeExpression, databaseType);
 			result.Append(";");
 		}
 	}

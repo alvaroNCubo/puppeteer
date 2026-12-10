@@ -258,7 +258,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				else if (valueType == typeof(string))
 				{
 					double decimalValue;
-					if (double.TryParse((string)value, out decimalValue))
+					if (double.TryParse((string)value, System.Globalization.NumberStyles.Float | System.Globalization.NumberStyles.AllowThousands, System.Globalization.CultureInfo.InvariantCulture, out decimalValue))
 						return (int)decimalValue;
 					else
 						throw new LanguageException($"Invalid cast from {valueType} to {cast}");
@@ -313,7 +313,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 					// Named for what it holds. The local was called `decimalValue` here too — the same
 					// copy/paste fingerprint that left three defects in the decimal group.
 					double parsed;
-					if (double.TryParse((string)value, out parsed))
+					if (double.TryParse((string)value, System.Globalization.NumberStyles.Float | System.Globalization.NumberStyles.AllowThousands, System.Globalization.CultureInfo.InvariantCulture, out parsed))
 						return parsed;
 					else
 						throw new LanguageException($"Invalid cast from {valueType} to {cast}");
@@ -351,11 +351,11 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
                     return (decimal)(double)value;
                 else if (valueType == typeof(string))
                 {
-                    // Parsed AS a decimal, not as a double narrowed afterwards. Culture handling is
-                    // left exactly as it was, matching the compiled decimal.Parse: changing it here
-                    // would trade one divergence for another.
+                    // Parsed AS a decimal, not as a double narrowed afterwards. Both this reading
+                    // and the compiled decimal.Parse name the invariant form, so the two paths
+                    // read the same text the same way on any host.
                     decimal parsed;
-                    if (decimal.TryParse((string)value, out parsed))
+                    if (decimal.TryParse((string)value, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out parsed))
                         return parsed;
                     else
                         throw new LanguageException($"Invalid cast from {valueType} to {cast}");
@@ -423,35 +423,6 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 
 			Type targetType = ComputeType();
 			Type sourceType = e.ComputeType();
-
-			// Helper method to get ToString with format for DateTime
-			Expression FormatDateTime(Expression dateExpr)
-			{
-				var dtType = typeof(DateTime);
-				var hourProp = Expression.Property(dateExpr, dtType.GetProperty(nameof(DateTime.Hour)));
-				var minuteProp = Expression.Property(dateExpr, dtType.GetProperty(nameof(DateTime.Minute)));
-				var secondProp = Expression.Property(dateExpr, dtType.GetProperty(nameof(DateTime.Second)));
-				var zero = Expression.Constant(0, typeof(int));
-				var formatShort = Expression.Constant("MM/dd/yyyy");
-				var formatLong = Expression.Constant("MM/dd/yyyy HH:mm:ss");
-				var toStringMethod = dtType.GetMethod("ToString", new[] { typeof(string) });
-
-				// (date.Hour == 0 && date.Minute == 0 && date.Second == 0)
-				var isShort = Expression.AndAlso(
-					Expression.AndAlso(
-						Expression.Equal(hourProp, zero),
-						Expression.Equal(minuteProp, zero)
-					),
-					Expression.Equal(secondProp, zero)
-				);
-
-				// date.ToString("MM/dd/yyyy") : date.ToString("MM/dd/yyyy HH:mm:ss")
-				return Expression.Condition(
-					isShort,
-					Expression.Call(dateExpr, toStringMethod, formatShort),
-					Expression.Call(dateExpr, toStringMethod, formatLong)
-				);
-			}
 
 			if (targetType.IsEnum)
 			{
@@ -522,8 +493,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				}
 				else if (sourceType == typeof(string))
 				{
-					var parseMethod = typeof(int).GetMethod(nameof(Int32.Parse), new[] { typeof(string) });
-					return Expression.Call(parseMethod, expr);
+					var parseMethod = typeof(int).GetMethod(nameof(Int32.Parse), new[] { typeof(string), typeof(IFormatProvider) });
+					return Expression.Call(parseMethod, expr, Expression.Constant(System.Globalization.CultureInfo.InvariantCulture, typeof(IFormatProvider)));
 				}
 				else if (sourceType == typeof(bool))
 				{
@@ -555,8 +526,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				}
 				else if (sourceType == typeof(string))
 				{
-					var parseMethod = typeof(long).GetMethod(nameof(Int64.Parse), new[] { typeof(string) });
-					return Expression.Call(parseMethod, expr);
+					var parseMethod = typeof(long).GetMethod(nameof(Int64.Parse), new[] { typeof(string), typeof(IFormatProvider) });
+					return Expression.Call(parseMethod, expr, Expression.Constant(System.Globalization.CultureInfo.InvariantCulture, typeof(IFormatProvider)));
 				}
 				else if (sourceType == typeof(bool))
 				{
@@ -592,8 +563,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				}
 				else if (sourceType == typeof(string))
 				{
-					var parseMethod = typeof(double).GetMethod(nameof(Double.Parse), new[] { typeof(string) });
-					return Expression.Call(parseMethod, expr);
+					var parseMethod = typeof(double).GetMethod(nameof(Double.Parse), new[] { typeof(string), typeof(IFormatProvider) });
+					return Expression.Call(parseMethod, expr, Expression.Constant(System.Globalization.CultureInfo.InvariantCulture, typeof(IFormatProvider)));
 				}
 				else if (sourceType == typeof(bool))
 				{
@@ -626,8 +597,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				}
 				else if (sourceType == typeof(string))
 				{
-					var parseMethod = typeof(decimal).GetMethod(nameof(decimal.Parse), new[] { typeof(string) });
-					return Expression.Call(parseMethod, expr);
+					var parseMethod = typeof(decimal).GetMethod(nameof(decimal.Parse), new[] { typeof(string), typeof(IFormatProvider) });
+					return Expression.Call(parseMethod, expr, Expression.Constant(System.Globalization.CultureInfo.InvariantCulture, typeof(IFormatProvider)));
 				}
 				else if (sourceType == typeof(bool))
 				{

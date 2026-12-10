@@ -20,8 +20,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		private bool statementsReleased;
 		private bool cachedHasSingleTellStatement;
 		private bool cachedContainsTell;
-		private bool cachedContainsExpose;
-		private bool? computedContainsExpose;
+		private bool cachedContainsRemember;
 		internal bool StatementsReleased => statementsReleased;
 
         private readonly bool programIsEval;
@@ -69,7 +68,6 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		// by NAME cannot under-inject: 'Now' is a reserved name (not declarable), so
 		// the only way to reference it is to write Now/@Now, which Collect<Id> does see.
 		internal bool ReferencesNow { get; set; }
-		internal string LastExposeData { get; private set; }
 
 		// Set by the interpreted Execute() after each run: true iff the execution
 		// emitted an EWI of a blocking severity (Error/Warning). The check-then-command
@@ -190,7 +188,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
                 if (statements[i] is TellStatement) return true;
             }
             // A user-authored `tell` (AssertiveTellStatement) can be nested inside an
-            // if/foreach block, exactly as an expose can. A nested tell has no
+            // if/foreach block. A nested tell has no
             // compiled-mode lowering either, so it must force the WHOLE program
             // interpreted — a nested tell that slipped through would compile and trip
             // the compiled-execution invariant in TellStatement.ExecuteExpression.
@@ -198,39 +196,30 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
             // the abstract TellStatement is never a node's concrete type, so the
             // concrete AssertiveTellStatement — the only user-authorable, nestable
             // tell — is the node to seek.)
-            return Collect<AssertiveTellStatement>().Any();
+            // A `tells to` declaration is nestable too (it is normally written inside an
+            // upgrade), and it has no compiled lowering either.
+            return Collect<AssertiveTellStatement>().Any() || Collect<TellsToStatement>().Any();
         }
 
-        // An `expose` has no compiled-mode lowering: the compiled path
-        // (ExecuteExpression) renders a single flat Output, so an expose is
-        // appended to the same document as `print` instead of its own expose
-        // channel, and LastExposeData is never materialized (only Execute()
-        // reads ExecutionOutput.GetExposeJson). The result is a policy-dependent
-        // semantic: the exposed value is captured and journaled interpreted but
-        // dropped compiled, so a Reaction seeking the expose matches under
-        // AlwaysInterpreted and silently fails under a compiling policy.
-        // AdjustCompilationMode uses this to force the WHOLE program interpreted,
-        // exactly as ContainsTell does — the interpreter routes the expose to its
-        // separate buffer and sets LastExposeData, making capture policy-invariant.
-        // Like a tell, an expose can be nested inside a foreach/if body, so the
-        // detection walks the AST (memoized: statements are immutable after parse).
-        internal bool ContainsExpose
+        // True iff the program contains a `remember` (arming or the framework's
+        // `remember settled` sentence) at any depth. Like a tell, a remember has no
+        // compiled-mode lowering — its Execute hands the ActorHandler an Appointment
+        // through the SymbolTable — so AdjustCompilationMode forces the WHOLE program
+        // interpreted. A remember-bearing program is therefore never released; the
+        // cached value only ever backs released programs, where it is false.
+        internal bool ContainsRemember
         {
             get
             {
-                if (statementsReleased) return cachedContainsExpose;
-                computedContainsExpose ??= ComputeContainsExpose();
-                return computedContainsExpose.Value;
+                if (statementsReleased) return cachedContainsRemember;
+                return ComputeContainsRemember();
             }
         }
 
-        private bool ComputeContainsExpose()
+        private bool ComputeContainsRemember()
         {
             if (statements == null) return false;
-            // A lone `expose` parses to a bare ExposeStatementIndividual; only a
-            // comma list is wrapped in an ExposeStatement. Collecting the individual
-            // covers both shapes (the wrapper visits its items).
-            return Collect<ExposeStatementIndividual>().Any();
+            return Collect<RememberStatement>().Any() || Collect<RememberSettledStatement>().Any();
         }
 
         internal bool IsQuery
@@ -297,19 +286,17 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				case CompilationModePolicy.Automatic:
 					if (IsCompiledMode) throw new LanguageException("The Program is already in compiled execution mode.");
 
-					// A `tell` or `expose` has no compiled-mode lowering, so a program
-					// carrying either runs interpreted. This is per-program and keeps
-					// the capture of the expose side-channel (LastExposeData) policy-
-					// invariant; the actor's other programs keep compiling — no global
+					// A `tell` or `remember` has no compiled-mode lowering, so a
+					// program carrying either runs interpreted. This is per-program; the
+					// actor's other programs keep compiling — no global
 					// interpreted regression.
-					IsCompiledMode = !useInterpretedMode && !ContainsTell && !ContainsExpose;
+					IsCompiledMode = !useInterpretedMode && !ContainsTell && !ContainsRemember;
 					break;
 				case CompilationModePolicy.AlwaysCompiled:
-					// Even under an explicit AlwaysCompiled policy a `tell`/`expose`
-					// cannot be compiled; fall back to interpreted for that program
-					// rather than dropping the expose side-channel at write-time.
+					// Even under an explicit AlwaysCompiled policy a `tell`/`remember`
+					// cannot be compiled; fall back to interpreted for that program.
 					// AlwaysCompiled exists only to pin unit-test execution mode.
-					IsCompiledMode = !ContainsTell && !ContainsExpose;
+					IsCompiledMode = !ContainsTell && !ContainsRemember;
 					break;
 				case CompilationModePolicy.AlwaysInterpreted:
 					IsCompiledMode = false;
@@ -330,28 +317,20 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		private volatile Func<Parameters, Output, string> _executable;
 		internal string ExecuteExpression(Parameters parameters)
 		{
-			bool builtByThisCall = false;
-			if (_executable == null)
-			{
-				lock (compileLock)
-				{
-					// Double-checked: a concurrent caller may have built it while we waited.
-					if (_executable == null)
-					{
-						this.SolveReferences(parameters, withStaticValidation: true);
+			return ExecuteExpressionCapturing(parameters, capture: null);
+		}
 
-						var programExpression = this.ProgramExpression();
-						var sw = LabInstrumentation.OnCompileElapsedTicks != null ? System.Diagnostics.Stopwatch.StartNew() : null;
-						_executable = programExpression.Compile();
-						if (sw != null) { sw.Stop(); LabInstrumentation.OnCompileElapsedTicks(sw.ElapsedTicks); }
+		internal void ExecuteExpressionInto(Parameters parameters, RentedOutput capture)
+		{
+			ArgumentNullException.ThrowIfNull(capture);
+			ExecuteExpressionCapturing(parameters, capture);
+		}
 
-						this.idParameters = null;
-						// The builder resolved (and bound this call's parameters) via
-						// SolveReferences above, so it skips the SolveParameters below.
-						builtByThisCall = true;
-					}
-				}
-			}
+		private string ExecuteExpressionCapturing(Parameters parameters, RentedOutput capture)
+		{
+			// The builder resolved (and bound this call's parameters) via SolveReferences,
+			// so it skips the SolveParameters below.
+			bool builtByThisCall = _executable == null && Build(parameters);
 
 			// Every caller that did NOT build (lock-free fast path, or one that waited and
 			// found the lambda already built) rebinds ITS parameters for this invocation.
@@ -362,12 +341,56 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			}
 
 			var output = (symbolTable.RecoveringState) ? Output.RentWithoutOutput() : Output.RentWithOutput();
-			var result = _executable(parameters, output);
+			string result;
+			if (capture != null) output.InstallCapture(capture);
+			try
+			{
+				result = _executable(parameters, output);
+			}
+			finally
+			{
+				output.ReleaseCapture();
+			}
 
 			Output.Return(output);
 			parameters.Clear();
 
 			return result;
+		}
+
+		// Resolves, statically validates and compiles a compiled Program once. Returns true
+		// for the call that built it. A command calls it before it reserves an entry id, so
+		// a body the validation refuses journals nothing, as an interpreted one does.
+		internal bool Build(Parameters parameters)
+		{
+			ArgumentNullException.ThrowIfNull(parameters);
+			if (_executable != null) return false;
+
+			lock (compileLock)
+			{
+				// Double-checked: a concurrent caller may have built it while we waited.
+				if (_executable != null) return false;
+
+				// A program that cannot be resolved or built fails the same way for every
+				// input, unlike one that faults while running on an input.
+				try
+				{
+					this.SolveReferences(parameters, withStaticValidation: true);
+
+					var programExpression = this.ProgramExpression();
+					var sw = LabInstrumentation.OnCompileElapsedTicks != null ? System.Diagnostics.Stopwatch.StartNew() : null;
+					_executable = programExpression.Compile();
+					if (sw != null) { sw.Stop(); LabInstrumentation.OnCompileElapsedTicks(sw.ElapsedTicks); }
+				}
+				catch (Exception buildFault)
+				{
+					ReactionDefinitionFault.Mark(buildFault);
+					throw;
+				}
+
+				this.idParameters = null;
+				return true;
+			}
 		}
 
 		// B.1c: drop the resolved AST of a compiled Program once its lambda is
@@ -400,10 +423,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			// cachedContainsTell is only ever snapshotted false — but keep it honest.)
 			cachedHasSingleTellStatement = statements.Count == 1 && statements[0] is TellStatement;
 			cachedContainsTell = ComputeContainsTell();
-			// A program reaching ReleaseStatements is compiled (gated above on
-			// IsCompiledMode), so by AdjustCompilationMode it can never contain an
-			// expose — snapshot it honestly anyway before the AST is dropped.
-			cachedContainsExpose = ComputeContainsExpose();
+			// Same reasoning as the tell: a remember-bearing program is forced interpreted
+			// and never reaches here, so this only ever snapshots false — kept honest.
+			cachedContainsRemember = ComputeContainsRemember();
 
 			// Drop the Statement tree and the all-references list. idDeclarations
 			// is kept (small, and Declarations may be queried) — the bulk freed
@@ -440,12 +462,25 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 
 			foreach (Statement source in statements)
 			{
-				// Top-level LOCAL declarations only occur in a read-only context (query/check),
-				// where the user scope starts local. In a command the top level is global, so
-				// this branch is inert (top-level locals never arise there). A block-local is
-				// self-contained inside its own BlockStatement.ExecuteExpression, so only a
-				// DIRECT top-level local needs its VariableSymbol storage declared and
-				// initialized in this lambda's block — mirroring BlockStatement.
+				// A `keep` in the body of an upgrade is visible after the body, and the body
+				// does not run once its upgrade is applied. Its storage is therefore bound
+				// here, before the upgrade, so the statements that follow find the slot
+				// whether or not the body runs on this perform.
+				if (source is UpgradeStatement upgrade)
+				{
+					foreach (NewInstanceStatement keep in upgrade.Collect<NewInstanceStatement>())
+					{
+						if (keep.IsKeep && keep.TryGetDeclaredVariable(out Id keptId) && keptId.LValueStorageExpression == null)
+						{
+							cmds.Add(keptId.AllocateStorageExpression(parametersParam, useLValueReference: true));
+						}
+					}
+				}
+
+				// A DIRECT top-level local (a `var` at the top level) needs its VariableSymbol
+				// storage declared and initialized in this lambda's block, mirroring
+				// BlockStatement; a block-local is self-contained inside its own
+				// BlockStatement.ExecuteExpression.
 				if (source is NewInstanceStatement topLevelAssignment
 					&& topLevelAssignment.TryGetDeclaredVariable(out Id lValueId)
 					&& lValueId.IsLocalVariable)
@@ -481,7 +516,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 
 			Expression toStr = Expression.Call(
 				outputParam,
-				typeof(Output).GetMethod(nameof(Output.ToString), Array.Empty<Type>())
+				typeof(Output).GetMethod(nameof(Output.Materialize), BindingFlags.Instance | BindingFlags.NonPublic, Array.Empty<Type>())
 			);
 			cmds.Add(toStr);
 
@@ -495,8 +530,10 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			return lambda;
 		}
 
-		private string Execute(bool clearParameters)
+		private string Execute(bool clearParameters, RentedOutput capture = null)
         {
+			// A replay path that performs without rebinding first (the serial follower).
+			if (resolvesReferencesOnFirstUse) ResolvePendingReferences(parameters);
 			ExecutionOutput output = (symbolTable.RecoveringState) ? ExecutionOutput.RentWithoutOutput() : ExecutionOutput.RentWithOutput();
 			output.Clear();
             foreach (Statement source in statements)
@@ -505,9 +542,23 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
                 source.Execute(output);
             }
             output.Finish();
-            string result = output.ToString();
-			string exposeJson = output.GetExposeJson();
-			LastExposeData = string.IsNullOrEmpty(exposeJson) ? null : exposeJson;
+            string result;
+            if (capture == null)
+            {
+                result = output.ToString();
+            }
+            else
+            {
+                output.PrintBuffer.InstallCapture(capture);
+                try
+                {
+                    result = output.PrintBuffer.Materialize();
+                }
+                finally
+                {
+                    output.PrintBuffer.ReleaseCapture();
+                }
+            }
 			// Capture BEFORE Return (which clears the buffers): only Error/Warning
 			// EWIs condition the command; an Information/Message does not.
 			LastCheckBlocked = output.HasBlockingEWI();
@@ -526,6 +577,12 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
             return Execute(clearParameters: true);
         }
 
+		internal void ExecuteInto(RentedOutput capture)
+        {
+            ArgumentNullException.ThrowIfNull(capture);
+            Execute(clearParameters: true, capture);
+        }
+
         private string ExecuteEval()
         {
             return Execute(false);
@@ -538,16 +595,24 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
         // (reading Output.HasBlockingEWI before the Output returns to the pool). Unlike
         // ExecuteExpression, a check does NOT clear parameters afterwards — the two-phase
         // check-then-command lifecycle (ActorHandler.PerformCheckThenCmd) owns parameter state.
-        internal string ExecuteCheck(Parameters parameters)
+        //
+        // The blocking verdict is returned per call. A compiled check is a cached Program shared
+        // by every concurrent reader, so a verdict kept on the instance could be overwritten by
+        // another reader's run before this caller read it, letting one call's command be skipped
+        // (or attempted) on another call's verdict. The interpreted branch keeps per-instance
+        // state by design and is only run by one caller at a time (see ActorHandler.PerformChk).
+        internal string ExecuteCheck(Parameters parameters, out bool blocked)
         {
             if (IsCompiledMode)
             {
-                return ExecuteCheckCompiled(parameters);
+                return ExecuteCheckCompiled(parameters, out blocked);
             }
-            return Execute(false);
+            string result = Execute(false);
+            blocked = LastCheckBlocked;
+            return result;
         }
 
-        private string ExecuteCheckCompiled(Parameters parameters)
+        private string ExecuteCheckCompiled(Parameters parameters, out bool blocked)
         {
             // Same compile-once guard as ExecuteExpression: checks run under a READ lock, so
             // the one-time build of the shared cached Program's lambda must be serialized.
@@ -578,7 +643,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
             string result = _executable(parameters, output);
             // The command-gating signal the interpreted Execute captures at its tail: only
             // Error/Warning EWIs condition the command. Read BEFORE returning to the pool.
-            LastCheckBlocked = output.HasBlockingEWI();
+            blocked = output.HasBlockingEWI();
             Output.Return(output);
             // Deliberately NO parameters.Clear() (see ExecuteCheck comment).
             return result;
@@ -737,8 +802,170 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			this.idDeclarations = solver.IdDeclarations().ToList();
 		}
 
+		// The declaration contract of this script, computed once from its text (it does not
+		// depend on puppet memory) and kept after a compiled Program releases its statements:
+		//   keepDeclarations    every `keep`, with the label of the upgrade that holds it;
+		//   namesWrittenOutside every name a plain assignment writes that no declaration of
+		//                       this script introduces, so it must be a slot of puppet memory
+		//                       or an @parameter when the script runs.
+		private List<(string Name, string UpgradeName)> keepDeclarations;
+		private List<string> namesWrittenOutside;
+
+		// Checks the declarations of the script against each other: a name is declared once
+		// per scope chain, a slot of puppet memory and a local never share a name within one
+		// script, a local never shadows another local, and a plain assignment never precedes
+		// the declaration that introduces its name. None of this depends on puppet memory, so
+		// it runs at parse time, replay included.
+		internal void ValidateDeclarationsStatically()
+		{
+			var assignments = this.Collect<NewInstanceStatement>().Where(x => x.LValue is Id).ToList();
+			var declarations = assignments.Where(x => x.Kind != DeclarationKind.Assignment).ToList();
+			var loopVariables = this.Collect<ForEachStatement>()
+				.SelectMany(x => new[] { x.Variable, x.IndexVariable })
+				.Where(x => x != null)
+				.ToList();
+
+			var keeps = new List<(string Name, string UpgradeName)>();
+			for (int i = 0; i < declarations.Count; i++)
+			{
+				NewInstanceStatement declaration = declarations[i];
+				Id declared = (Id)declaration.LValue;
+				if (declaration.IsKeep) keeps.Add((declared.Name, declaration.EnclosingUpgradeName));
+
+				for (int j = 0; j < i; j++)
+				{
+					NewInstanceStatement earlier = declarations[j];
+					Id earlierDeclared = (Id)earlier.LValue;
+					if (!string.Equals(earlierDeclared.Name, declared.Name, StringComparison.OrdinalIgnoreCase)) continue;
+
+					if (earlier.IsKeep && declaration.IsKeep)
+					{
+						throw new LanguageException($"'keep {declared.Name}' is declared twice in the same script.");
+					}
+					if (earlier.IsKeep != declaration.IsKeep)
+					{
+						throw new LanguageException($"'{declared.Name}' is declared both with 'keep' and with 'var' in the same script; a slot of puppet memory and a local of the same script cannot share a name.");
+					}
+					if (SharesScopeChain(earlierDeclared, declared))
+					{
+						throw new LanguageException($"'var {declared.Name}' is already declared in this scope or in an enclosing one; a local cannot shadow another local of the same script.");
+					}
+				}
+
+				if (declaration.IsVar)
+				{
+					foreach (Id loopVariable in loopVariables)
+					{
+						if (string.Equals(loopVariable.Name, declared.Name, StringComparison.OrdinalIgnoreCase) && SharesScopeChain(loopVariable, declared))
+						{
+							throw new LanguageException($"'var {declared.Name}' shadows the loop variable '{loopVariable.Name}'; a local cannot shadow another local of the same script.");
+						}
+					}
+				}
+			}
+
+			var outside = new List<string>();
+			for (int i = 0; i < assignments.Count; i++)
+			{
+				NewInstanceStatement assignment = assignments[i];
+				if (assignment.Kind != DeclarationKind.Assignment) continue;
+				Id target = (Id)assignment.LValue;
+
+				bool bound = loopVariables.Any(v => string.Equals(v.Name, target.Name, StringComparison.OrdinalIgnoreCase) && v.IsReferencedBy(target));
+				for (int j = 0; j < assignments.Count && !bound; j++)
+				{
+					NewInstanceStatement candidate = assignments[j];
+					if (candidate.Kind == DeclarationKind.Assignment) continue;
+					Id declared = (Id)candidate.LValue;
+					if (!declared.IsReferencedBy(target)) continue;
+					if (j > i)
+					{
+						throw new LanguageException($"'{target.Name}' is assigned before its declaration '{(candidate.IsKeep ? "keep" : "var")} {target.Name}' in the same script.");
+					}
+					bound = true;
+				}
+				if (!bound && !outside.Contains(target.Name, StringComparer.OrdinalIgnoreCase)) outside.Add(target.Name);
+			}
+
+			this.keepDeclarations = keeps;
+			this.namesWrittenOutside = outside;
+		}
+
+		private static bool SharesScopeChain(Id one, Id other)
+		{
+			return one.IsReferencedBy(other) || other.IsReferencedBy(one);
+		}
+
+		// True when a `var` or a loop variable of this script introduces the name `target`
+		// writes, so the write lands in a local whatever puppet memory holds under that name.
+		internal bool DeclaresLocalFor(Id target)
+		{
+			ArgumentNullException.ThrowIfNull(target);
+			foreach (NewInstanceStatement assignment in this.Collect<NewInstanceStatement>())
+			{
+				if (!assignment.IsVar) continue;
+				Id declared = (Id)assignment.LValue;
+				if (declared == target || declared.IsReferencedBy(target)) return true;
+			}
+			foreach (ForEachStatement loop in this.Collect<ForEachStatement>())
+			{
+				if (loop.Variable != null && (loop.Variable == target || loop.Variable.IsReferencedBy(target))) return true;
+				if (loop.IndexVariable != null && (loop.IndexVariable == target || loop.IndexVariable.IsReferencedBy(target))) return true;
+			}
+			return false;
+		}
+
+		// Checks the declaration contract against puppet memory right before a perform runs,
+		// so a refused script changes nothing: a `keep` must not find its slot already in
+		// memory (unless it sits in an upgrade already applied, whose body will not run), and
+		// a plain assignment to a name no declaration of the script introduces must write a
+		// slot that memory already holds, or an @parameter. Replay is exempt: the journal only
+		// holds scripts that passed this check when they were performed.
+		internal void ValidateDeclarationsAgainstPuppetMemory(Parameters parameters)
+		{
+			ArgumentNullException.ThrowIfNull(parameters);
+			if (symbolTable.RecoveringState || IsRehydrationReparse || ReplayResolutionScope.Active) return;
+			if (keepDeclarations == null) throw new LanguageException("The declarations of the program were not validated when it was parsed.");
+
+			foreach (var keep in keepDeclarations)
+			{
+				if (!symbolTable.HasVariable(keep.Name)) continue;
+				if (keep.UpgradeName != null && symbolTable.IsUpgradeApplied(keep.UpgradeName)) continue;
+				throw NewInstanceStatement.KeepOfExistingSlot(keep.Name);
+			}
+			foreach (string name in namesWrittenOutside)
+			{
+				if (parameters.ContainsParameter(name)) continue;
+				// An Eval body writes the names the script that holds it declared.
+				if (ExternalDeclarations.Any(declared => string.Equals(declared.Name, name, StringComparison.OrdinalIgnoreCase))) continue;
+				if (symbolTable.HasVariable(name)) continue;
+				throw NewInstanceStatement.NotDeclared(name);
+			}
+		}
+
+		// Set on an interpreted Action rebuilt from a journaled Define: it resolves its
+		// references when it is first used rather than when the Define is read, because
+		// the entries that precede the Define in the journal may not have been applied yet.
+		private bool resolvesReferencesOnFirstUse;
+
+		internal void ResolveReferencesOnFirstUse()
+		{
+			if (IsCompiledMode) throw new LanguageException("A compiled Program resolves its references when it is built.");
+			if (this.parameterSignature != null) throw new LanguageException("The program references have already been resolved; they cannot be resolved again.");
+			resolvesReferencesOnFirstUse = true;
+		}
+
+		private void ResolvePendingReferences(Parameters parameters)
+		{
+			if (!resolvesReferencesOnFirstUse) return;
+			resolvesReferencesOnFirstUse = false;
+			SolveReferences(parameters, withStaticValidation: false);
+		}
+
         internal void SolveParameters(Parameters parameters)
         {
+			ArgumentNullException.ThrowIfNull(parameters);
+			ResolvePendingReferences(parameters);
 			if (this.parameterSignature != null && ! this.parameterSignature.IsCompatible(parameters))
 			{
 				throw new LanguageException("The provided parameters are not compatible with the Program's parameter signature.");
@@ -841,6 +1068,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
             private readonly List<Id> localDeclarations;
             private readonly List<Id> allIds;
             private readonly HashSet<Id> parametersIds;
+			// Every assigned Id that writes a slot of puppet memory (see the ctor).
+			private readonly HashSet<Id> memoryIds = new HashSet<Id>();
 			private readonly SymbolTable symbolTable;
 			private readonly bool isQuery;
 			private readonly bool isCheck;
@@ -849,7 +1078,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			// A genuine read-only user context: a real PerformQuery or a real check. Such a
 			// context touches no journal and has no global write surface, so its user scope
 			// is local-only: a top-level assignment creates a LOCAL and a scope-0 global
-			// create is unreachable — the same reason expose/tell/upgrade are rejected there.
+			// create is unreachable — the same reason tell/upgrade are rejected there.
 			// isCheck alone is NOT enough: journal replay OVERLOADS isCheck to mean "don't
 			// need output" and re-parses ordinary COMMANDS (which DO create globals). Two
 			// independent signals exclude every replay flavor:
@@ -867,17 +1096,80 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				this.isCheck = program.IsCheck;
 				this.isRehydrationReparse = program.IsRehydrationReparse;
 
-				// Collect LValues from assignments, excluding those that already exist as global variables
-				var lValuesFromAssignments = program.Collect<NewInstanceStatement>()
+				if (isCheck && IsReadOnlyUserContext)
+				{
+					RejectGlobalAssignmentInCheck(program, initialParameterSet);
+				}
+
+				var assignmentStatements = program.Collect<NewInstanceStatement>()
 					.Where(x => x.LValue is Id)
-					.Select(x => (Id)x.LValue)
-					.Where(id => !symbolTable.HasVariable(id.Name))  // Filter out existing global variables
 					.ToList();
 
-                var forVariables = program.Collect<ForEachStatement>().Where(x => x.Variable != null).Select(x => (Id)x.Variable);
+				if (IsReadOnlyUserContext)
+				{
+					NewInstanceStatement keep = assignmentStatements.FirstOrDefault(x => x.IsKeep);
+					if (keep != null) throw NewInstanceStatement.KeepInReadOnlyContext(((Id)keep.LValue).Name, isQuery ? "a query" : "a check");
+				}
+
+                var forVariables = program.Collect<ForEachStatement>().Where(x => x.Variable != null).Select(x => (Id)x.Variable).ToList();
                 var forIndexVariables = program.Collect<ForEachStatement>()
                     .Where(x => x.IndexVariable != null)
-                    .Select(x => (Id)x.IndexVariable);
+                    .Select(x => (Id)x.IndexVariable).ToList();
+
+				// The lifetime of every assigned name comes from its declaration, never from the
+				// block it sits in: a `keep` (and a plain assignment bound to one) writes puppet
+				// memory, a `var` or a loop variable (and a plain assignment bound to one) writes
+				// a local. A plain assignment no declaration of the script binds writes a slot of
+				// puppet memory; ValidateDeclarationsAgainstPuppetMemory has already refused it
+				// before a live perform when no such slot exists, and replay only reads scripts
+				// that passed that check.
+				var lValuesFromAssignments = new List<Id>();
+				foreach (NewInstanceStatement statement in assignmentStatements)
+				{
+					Id target = (Id)statement.LValue;
+					switch (statement.Kind)
+					{
+						case DeclarationKind.Var:
+							lValuesFromAssignments.Add(target);
+							break;
+						case DeclarationKind.Keep:
+							memoryIds.Add(target);
+							if (!symbolTable.HasVariable(target.Name)) lValuesFromAssignments.Add(target);
+							break;
+						default:
+							Id binding = assignmentStatements
+								.Where(x => x.Kind != DeclarationKind.Assignment)
+								.Select(x => (Id)x.LValue)
+								.Concat(forVariables)
+								.Concat(forIndexVariables)
+								.FirstOrDefault(declared => declared.IsReferencedBy(target));
+							// An Eval body writes the names of the script that holds it: the
+							// enclosing script's declarations arrive as ExternalDeclarations.
+							Id external = binding == null
+								? program.ExternalDeclarations.FirstOrDefault(declared => declared != target && declared.IsLValue && declared.IsReferencedBy(target))
+								: null;
+							if (external != null)
+							{
+								if (external.IsGlobalVariable) memoryIds.Add(target);
+								if (!symbolTable.HasVariable(target.Name) || !external.IsGlobalVariable) lValuesFromAssignments.Add(target);
+							}
+							else if (binding == null)
+							{
+								memoryIds.Add(target);
+								if (!symbolTable.HasVariable(target.Name)) lValuesFromAssignments.Add(target);
+							}
+							else if (memoryIds.Contains(binding) || IsKeepDeclaration(assignmentStatements, binding))
+							{
+								memoryIds.Add(target);
+								if (!symbolTable.HasVariable(target.Name)) lValuesFromAssignments.Add(target);
+							}
+							else
+							{
+								lValuesFromAssignments.Add(target);
+							}
+							break;
+					}
+				}
                 localDeclarations = lValuesFromAssignments
                     .Union(forVariables)
                     .Union(forIndexVariables)
@@ -902,11 +1194,10 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 					parametersIds.Add(paramLValue);
 				}
 
-				// Second, process LValues that are references to existing global variables
-				var globalLValues = program.Collect<NewInstanceStatement>()
-					.Where(x => x.LValue is Id)
+				// Second, process LValues that write a slot puppet memory already holds
+				var globalLValues = assignmentStatements
 					.Select(x => (Id)x.LValue)
-					.Where(id => symbolTable.HasVariable(id.Name) && !initialParameterSet.ContainsParameter(id.Name))
+					.Where(id => memoryIds.Contains(id) && symbolTable.HasVariable(id.Name) && !initialParameterSet.ContainsParameter(id.Name))
 					.ToList();
 
 				foreach (var globalLValue in globalLValues)
@@ -932,23 +1223,10 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 						id.DeclareAsLocalParameter(initialParameterSet[id.Name]);
                     }
 
-					if (id.Level == 0 && !id.IsParameter)
+					if (memoryIds.Contains(id) && !id.IsParameter)
                     {
-                        if (IsReadOnlyUserContext)
-                        {
-                            // Read-only context: the user scope is local-only, so a top-level
-                            // (scope-0) assignment to a fresh name creates a LOCAL, not a
-                            // global. Global creation is structurally unreachable here — the
-                            // same reason expose/tell/upgrade are rejected. An assignment to a
-                            // name that ALREADY resolved to a global is handled by the
-                            // globalLValues loop above (rejected via RejectGlobalDeclarationInQuery).
-                            id.DeclareAsLocalVariable();
-                        }
-                        else
-                        {
-                            RejectGlobalDeclarationInQuery(id);
-                            id.DeclareAsGlobalVariable();
-                        }
+                        RejectGlobalDeclarationInQuery(id);
+                        id.DeclareAsGlobalVariable();
                     }
                     else if (id.Level >= programLevel && !id.IsGlobalVariable && !id.IsParameter)
                     {
@@ -1023,6 +1301,11 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 					}
 				}
             }
+
+			private static bool IsKeepDeclaration(List<NewInstanceStatement> assignmentStatements, Id declared)
+			{
+				return assignmentStatements.Any(x => x.IsKeep && x.LValue == declared);
+			}
 
             internal void SolveIdReferences()
             {
@@ -1104,20 +1387,41 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
             }
 
 			// A read-only context (query or check) is never journaled, so it must not write a
-			// top-level global variable — that would mutate actor state. A fresh top-level
-			// name is declared LOCAL (see the IsReadOnlyUserContext branch in the ctor) and
-			// never reaches this guard; only an assignment whose LValue already resolved to an
-			// EXISTING global does (the globalLValues loop), and that write is rejected. The
-			// parser cannot make this distinction eagerly: the Lexer drops the '@' alias and
-			// the parameter set is unknown until reference resolution, so an Out/InOut
-			// parameter LValue is Scope.Parameter by the time this runs and never reaches the
+			// slot of puppet memory — that would mutate actor state — at any depth of blocks.
+			// A name a `var` declares is a local and never reaches this guard. The parser
+			// cannot make this distinction eagerly: the Lexer drops the '@' alias and the
+			// parameter set is unknown until reference resolution, so an Out/InOut parameter
+			// LValue is Scope.Parameter by the time this runs and never reaches the
 			// DeclareAsGlobalVariable sites that call this — only genuine globals do.
 			private void RejectGlobalDeclarationInQuery(Id lValue)
 			{
-				if (IsReadOnlyUserContext && lValue.Level == 0)
+				if (IsReadOnlyUserContext)
 				{
 					string context = isQuery ? "a query" : "a check";
 					throw new LanguageException($"Global variable declarations are not allowed in queries. Cannot assign to the global variable '{lValue.Name}' in {context} because {context} is read-only. If '{lValue.Name}' is meant to receive a computed result, declare it as an output parameter (Parameter.Out) and reference it as '@{lValue.Name}'.");
+				}
+			}
+
+			// The resolution-time counterpart of Parser.RequireNoGlobalAssignment. Parsing
+			// refuses a check that assigns a global of the subject, but a global can appear
+			// between that parse and this resolution (they run under separate acquisitions of
+			// the lock, so a command can commit in between), and an Eval body inside a check
+			// is parsed at run time without passing through Parser.Parse. Here the parameter
+			// set is known, so a parameter that shares a global's name is not refused; a name
+			// an earlier resolution of this Program bound as a local stays a local.
+			private void RejectGlobalAssignmentInCheck(Program program, Parameters initialParameterSet)
+			{
+				foreach (NewInstanceStatement assignment in program.Collect<NewInstanceStatement>())
+				{
+					Id target = assignment.AssignedVariable();
+					if (target == null) continue;
+					if (initialParameterSet.ContainsParameter(target.Name)) continue;
+					if (target.IsLocalVariable) continue;
+					if (program.DeclaresLocalFor(target)) continue;
+					if (symbolTable.HasVariable(target.Name))
+					{
+						throw NewInstanceStatement.GlobalAssignmentInCheck(target.Name);
+					}
 				}
 			}
 

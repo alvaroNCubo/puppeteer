@@ -62,6 +62,20 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
                 e.write(result, databaseType);
             }
             result.Append(')');
+            WriteNamespaceClause(result, targetNamespace);
+        }
+
+        // The `in <namespace>` clause is part of what the body says: it selects one class among
+        // homonyms. The rendered text is what an Action is journaled with and what keys its
+        // identity, so it carries the clause; without it the journal would hold a body that no
+        // longer resolves, and two bodies that differ only in the namespace would be one Action.
+        internal static void WriteNamespaceClause(StringBuilder result, string targetNamespace)
+        {
+            if (result == null) throw new ArgumentNullException(nameof(result));
+            if (targetNamespace == null) return;
+
+            result.Append(" in ");
+            result.Append(targetNamespace);
         }
 
 		internal override Type ComputeType()
@@ -264,14 +278,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
                 constructorArgValues = DotAccess.BindValuesToParameters(constructorSignature, evaluatedArguments);
             }
 
-            try
-            {
-                return (object)constructor.Invoke(constructorArgValues);
-            }
-            catch (Exception e)
-            {
-                throw new LanguageException($"Error while instantiating class '{className}'. Details: {e.Message}");
-            }
+            // The domain's own exception reaches the caller, as in the compiled mode.
+            return constructor.Invoke(BindingFlags.DoNotWrapExceptions, null, constructorArgValues, null);
         }
 
         // Interpreted binding of an expanded params constructor: binds the fixed parameters by the

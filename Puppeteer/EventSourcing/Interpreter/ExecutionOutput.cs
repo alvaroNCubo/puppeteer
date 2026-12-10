@@ -8,49 +8,42 @@ namespace Puppeteer.EventSourcing.Interpreter
 	internal class ExecutionOutput
 	{
 		private readonly Output printBuffer;
-		private readonly Output exposeBuffer;
 		private readonly bool writeOutput;
-		private readonly bool isRehydrating;
 
-		private ExecutionOutput(bool withOutput, bool isRehydrating)
+		private ExecutionOutput(bool withOutput)
 		{
 			writeOutput = withOutput;
-			this.isRehydrating = isRehydrating;
 			printBuffer = withOutput ? Output.RentWithOutput() : Output.RentWithoutOutput();
-			exposeBuffer = withOutput ? Output.RentWithOutput() : Output.RentWithoutOutput();
 		}
 
 		internal Output PrintBuffer => printBuffer;
-		internal Output ExposeBuffer => exposeBuffer;
+
+		// The act's iteration budget is tallied on the print buffer.
+		internal Output TurnLedger => printBuffer;
 
 		internal bool IsWriting => writeOutput;
-		internal bool IsRehydrating => isRehydrating;
 
 		internal void Clear()
 		{
 			printBuffer.Clear();
-			exposeBuffer.Clear();
 		}
 
 		/// <summary>
-		/// Install the formatter on both inner Outputs. Called by the
+		/// Install the formatter on the inner Output. Called by the
 		/// pool's Rent path; propagates the active <see cref="FormatterContext"/>
 		/// down to byte-emission level.
 		/// </summary>
 		internal void InstallFormatter(IOutputFormatter prototype)
 		{
 			printBuffer.InstallFormatter(prototype);
-			exposeBuffer.InstallFormatter(prototype);
 		}
 
 		internal void Finish()
 		{
 			printBuffer.Finish();
-			exposeBuffer.Finish();
 		}
 
 		internal string GetPrintJson() => printBuffer.ToString();
-		internal string GetExposeJson() => exposeBuffer.ToString();
 
 		internal bool HasEWIS() => printBuffer.HasEWIS();
 
@@ -59,35 +52,31 @@ namespace Puppeteer.EventSourcing.Interpreter
 
 		public override string ToString() => GetPrintJson();
 
-		internal void OpenForEach()
+		internal void OpenForEach(string variableName)
 		{
-			printBuffer.OpenForEach();
-			exposeBuffer.OpenForEach();
+			printBuffer.OpenForEach(variableName);
 		}
 
 		internal void BeginForEachMoveNext()
 		{
 			printBuffer.BeginForEachMoveNext();
-			exposeBuffer.BeginForEachMoveNext();
 		}
 
 		internal void EndForEachMoveNext()
 		{
 			printBuffer.EndForEachMoveNext();
-			exposeBuffer.EndForEachMoveNext();
 		}
 
 		internal void CloseForEach(string variableName)
 		{
 			printBuffer.CloseForEach(variableName);
-			exposeBuffer.CloseForEach(variableName);
 		}
 
 		// Per-thread pool. The previous shared ConcurrentStack<ExecutionOutput>
 		// design had a fatal double-return bug compounded by cross-thread
 		// sharing:
 		//   * Return() pushed the ExecutionOutput to one pool while ALSO
-		//     pushing its inner printBuffer/exposeBuffer to the OutputPool
+		//     pushing its inner printBuffer to the OutputPool
 		//     (Output.Return) — so the same Output instance was tracked by
 		//     two pools at once. A later Rent from either pool could hand
 		//     out an Output already aliased to a still-live ExecutionOutput,
@@ -109,12 +98,12 @@ namespace Puppeteer.EventSourcing.Interpreter
 				_maxPoolSize = maxPoolSize;
 			}
 
-			internal ExecutionOutput Rent(bool isRehydrating)
+			internal ExecutionOutput Rent()
 			{
 				var stack = _objects.Value;
 				ExecutionOutput item = stack.Count > 0
 					? stack.Pop()
-					: new ExecutionOutput(withOutput: _withOutput, isRehydrating: isRehydrating);
+					: new ExecutionOutput(withOutput: _withOutput);
 				// Install the active formatter (if any) on the inner Outputs
 				// before handing the ExecutionOutput out. FormatterContext.Active
 				// is null when no Push has happened on this thread → defaults
@@ -140,12 +129,12 @@ namespace Puppeteer.EventSourcing.Interpreter
 
 		internal static ExecutionOutput RentWithOutput()
 		{
-			return _withOutputPool.Rent(isRehydrating: false);
+			return _withOutputPool.Rent();
 		}
 
 		internal static ExecutionOutput RentWithoutOutput()
 		{
-			return _withoutOutputPool.Rent(isRehydrating: true);
+			return _withoutOutputPool.Rent();
 		}
 
 		internal static void Return(ExecutionOutput rentedOutput)

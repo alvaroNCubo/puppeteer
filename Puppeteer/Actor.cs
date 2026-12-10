@@ -28,6 +28,19 @@ namespace Puppeteer
 			internal set => Handler.CompiledModePolicy = value;
 		}
 
+		// How many turns of a 'foreach' one act may run. An act holds the subject
+		// while it runs -- a command under the write lock, and every query queued
+		// behind it -- so its extent is bounded by the engine rather than promised
+		// by the repertoire. The default is derived from the measured cost of a
+		// turn; an actor whose repertoire legitimately walks longer sequences
+		// raises it here, which is why this half of the dial IS part of the
+		// published surface: the bound is the host's to widen, deliberately.
+		public long MaxForEachTurnsPerAct
+		{
+			get => Handler.MaxForEachTurnsPerAct;
+			set => Handler.MaxForEachTurnsPerAct = value;
+		}
+
 		protected internal Actor(string name)
 			: this(name, Array.Empty<Assembly>())
 		{
@@ -72,19 +85,30 @@ namespace Puppeteer
 		// See notes/reactions-outbox-emit.md.
 		public OutboxRelay Outbox => Handler.OutboxRelay;
 
+		// Attention mechanism (`remember`) — the clock port. The host hands the actor
+		// the clock its substrate keeps time with; the actor registers itself as the
+		// wake handler. No DateTime crosses this port: the actor asks for durations and
+		// receives contentless knocks, then reads its own Now. Configure it before the
+		// repertoire arms its first commitment; arming without a clock fails loudly at
+		// the `remember` statement. Single-assignment, like the tell transport.
+		public void UseAttentionClock(Puppeteer.Attention.IAttentionClock clock)
+		{
+			if (clock == null) throw new ArgumentNullException(nameof(clock));
+			Handler.AttentionClock = clock;
+		}
+
 		// Read-only inspection surface for CLI / AI / MCP / test-harness use.
 		// Separated from the domain DSL by construction: the verbs live in an
 		// interface that EVERY actor exposes by virtue of being Puppeteer, not by
 		// virtue of being a specific domain type. Read-only by contract — writing
-		// goes through Perform / Tell, never here. Enables the AI-native CLI shadow
-		// mode: an AI that has only Introspection cannot mutate the primary's
-		// journal even if it wants to. Stage 1 (signed 2026-05-31): only ShowEntry.
+		// goes through Perform / Tell, never here: an AI that has only Introspection
+		// cannot mutate the journal even if it wants to. Stage 1 (signed 2026-05-31):
+		// only ShowEntry.
 		public Puppeteer.EventSourcing.IActorIntrospection Introspection => Handler;
 
 		// The actor journal's current head (EntryId of the last written record).
-		// Exposed publicly so external hosts (puppeteer-cli, ShadowPerformance,
-		// follower harness) know how far to sync / mirror without needing
-		// InternalsVisibleTo. The equivalent on Shadow was already public (Shadow.CurrentEntryId).
+		// Exposed publicly so external hosts (puppeteer-cli, follower harness) know
+		// how far to sync / mirror without needing InternalsVisibleTo.
 		public long CurrentEntryId => Handler.CurrentEntryId;
 
 		public Assembly[] LibraryAssemblies => Handler.LibraryAssemblies;
@@ -114,7 +138,7 @@ namespace Puppeteer
 		}
 
 		// Lab-only public path to the otherwise-internal storage configuration.
-		// Mirrors what `StageHook.InitializeStorage` does for the Choreography host;
+		// Mirrors what `StageManagerHook.InitializeStorage` does for the Choreography host;
 		// this overload exposes the same capability to lab tests without the
 		// InternalsVisibleTo/signing plumbing of `Handler.EventSourcingStorage`.
 		public void ConfigureStorage(DatabaseType dbType, string connectionString)
@@ -137,6 +161,12 @@ namespace Puppeteer
 			Handler.GracefulExit();
 		}
 
+		// True once a journal write failed while the process lived: the actor refuses every
+		// command and query (ActorStoppedException) until it is rebuilt from its journal.
+		// A supervisor rebuilds it by exiting this instance and opening a new actor on the
+		// same storage.
+		public bool IsStopped => Handler.IsStopped;
+
 		// Distill: physically materializes the journal's elisions. Replaces the old
 		// PerformTrim of Actor V1. Trim(DateTime) still exists separately for date-based
 		// preservation; Distill operates on the logical elision accumulated by reactions
@@ -153,23 +183,6 @@ namespace Puppeteer
 		public DistillCommand Distill()
 		{
 			return new DistillCommand(Handler);
-		}
-
-		// Shadow Replay — S1 (handoff_shadow_S1_implementation.md / design §3.0).
-		// Facade of the primitive: produces a derived-laboratory actor isolated from
-		// this production actor. It reads the real journal (replay via SyncUntil) but
-		// writes to its OWN storage and produces ZERO external effect. The Shadow is a
-		// primitive of the actor, NOT a subtype of Performance; a ShadowPerformance
-		// hosts it by composition for deployment.
-		//
-		// The primary's reactions are NOT cloned automatically (the builder is
-		// imperative). The caller re-declares the ones it wants to observe + experimental
-		// ones via cfg.ConfigureReactions, with the same Theme A API pointing at the shadow.
-		public Shadow Shadow(ShadowConfig cfg)
-		{
-			ArgumentNullException.ThrowIfNull(cfg);
-			ActorHandler shadowHandler = Handler.CreateShadow(cfg);
-			return new Shadow(shadowHandler.ShadowActor, cfg);
 		}
 	}
 }

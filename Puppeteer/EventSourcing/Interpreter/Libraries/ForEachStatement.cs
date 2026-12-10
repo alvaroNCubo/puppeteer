@@ -62,6 +62,25 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			}
 		}
 
+		// The source as the author wrote it, for the refusal to name the thing the
+		// author can act on. Rendered once and kept: two threads reaching it at the
+		// same time render the same text.
+		private string collectionName;
+
+		private string CollectionName
+		{
+			get
+			{
+				if (collectionName == null)
+				{
+					StringBuilder rendered = new StringBuilder();
+					expression.write(rendered, DatabaseType.IN_MEMORY);
+					collectionName = rendered.Length > 0 ? rendered.ToString() : (indexOnly ? "_" : variable.Name);
+				}
+				return collectionName;
+			}
+		}
+
 		internal override void Execute(ExecutionOutput output)
 		{
 			bool bodyIsBlock = this.body is BlockStatement;
@@ -70,45 +89,15 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				return;
 			}
 
-			Type elementType;
-			IEnumerator iterador;
-			var evaluatedExpression = expression.Execute();
-			if (evaluatedExpression is IEnumerable)
-			{
-				var expressionValues = (evaluatedExpression as IEnumerable).GetEnumerator();
-				var expressionType = evaluatedExpression.GetType();
+			// The snapshot is taken BEFORE the loop opens: what the body walks is
+			// the sequence as it stood at the opening, and the act's extent is
+			// charged to its budget here, once, for all of it.
+			object evaluatedExpression = expression.Execute();
+			List<object> snapshot = ForEachRuntime.Snapshot(evaluatedExpression, output.TurnLedger, symbolTable, CollectionName);
+			Type elementType = ForEachRuntime.ElementTypeOf(evaluatedExpression);
+			IEnumerator iterador = snapshot.GetEnumerator();
 
-				int[] anArray = Array.Empty<int>();
-
-				if (expressionValues.GetType() == anArray.GetEnumerator().GetType())
-				{
-
-					elementType = expressionType.GetElementType();
-				}
-				else
-				{
-					elementType = expressionValues.GetType().GenericTypeArguments[0];
-				}
-				if (typeof(object).IsAssignableFrom(elementType))
-				{
-					iterador = expressionValues;
-				}
-				else
-				{
-					List<object> listaTemp = new List<object>();
-					foreach (var elemento in (evaluatedExpression as IEnumerable))
-					{
-						listaTemp.Add(elemento);
-					}
-					iterador = listaTemp.GetEnumerator();
-				}
-			}
-			else
-			{
-				throw new LanguageException("The value of the 'foreach' expression is neither a List nor an IEnumerable.");
-			}
-
-			output.OpenForEach();
+			output.OpenForEach(indexOnly ? "_" : variable.Name);
 
 			if (!bodyIsBlock)
 			{
@@ -205,6 +194,15 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				iteratorVarDeclaration = Expression.Variable(typeof(object), "_foreach_iter_discard_");
 			}
 
+			// The enumerator is built over a SNAPSHOT of the expression, never over
+			// the sequence the repertoire returned: the loop walks what was there
+			// when it opened, and the turns it will run are charged to the act's
+			// budget at that moment. The interpreted path takes the same snapshot,
+			// so both modes iterate the same set the same number of times.
+			Expression ledgerExp = outputParam;
+			Expression symbolTableExp = Expression.Constant(symbolTable, typeof(SymbolTable));
+			Expression collectionNameExp = Expression.Constant(CollectionName, typeof(string));
+
 			if (elementType != null && collectionType.GetInterfaces().Any(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IEnumerable<>)))
 			{
 				// Use generic path only if the type implements IEnumerable<T>
@@ -214,8 +212,20 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				var genericEnumerableType = typeof(IEnumerable<>).MakeGenericType(elementType);
 				MethodInfo getEnumeratorMethod = genericEnumerableType.GetMethod(nameof(IEnumerable.GetEnumerator), Array.Empty<Type>());
 
-				iterador = Expression.Call(
+				MethodInfo typedSnapshot = typeof(ForEachRuntime)
+					.GetMethod(nameof(ForEachRuntime.Snapshot), BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public, new[] { typeof(IEnumerable<>).MakeGenericType(Type.MakeGenericMethodParameter(0)), typeof(Output), typeof(SymbolTable), typeof(string) })
+					.MakeGenericMethod(elementType);
+
+				Expression snapshot = Expression.Call(
+					typedSnapshot,
 					Expression.Convert(expressionExp, genericEnumerableType),
+					ledgerExp,
+					symbolTableExp,
+					collectionNameExp
+				);
+
+				iterador = Expression.Call(
+					Expression.Convert(snapshot, genericEnumerableType),
 					getEnumeratorMethod
 				);
 				iterador = Expression.Assign(varIterador, Expression.Convert(iterador, iEnumeratorType));
@@ -226,8 +236,19 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				iEnumeratorType = typeof(IEnumerator);
 				varIterador = Expression.Variable(iEnumeratorType, newVariable);
 
+				MethodInfo untypedSnapshot = typeof(ForEachRuntime)
+					.GetMethod(nameof(ForEachRuntime.Snapshot), BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public, new[] { typeof(object), typeof(Output), typeof(SymbolTable), typeof(string) });
+
+				Expression snapshot = Expression.Call(
+					untypedSnapshot,
+					Expression.Convert(expressionExp, typeof(object)),
+					ledgerExp,
+					symbolTableExp,
+					collectionNameExp
+				);
+
 				iterador = Expression.Call(
-					Expression.Convert(expressionExp, typeof(IEnumerable)),
+					Expression.Convert(snapshot, typeof(IEnumerable)),
 					typeof(IEnumerable).GetMethod(nameof(IEnumerable.GetEnumerator), Array.Empty<Type>())
 				);
 				iterador = Expression.Assign(varIterador, iterador);
@@ -245,9 +266,11 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 
 			Expression outputExp = outputParam;
 
+			string collectionAlias = indexOnly ? "_" : this.variable.Name;
 			Expression outputOpenFor = Expression.Call(
 				outputExp,
-				typeof(Output).GetMethod(nameof(Output.OpenForEach), BindingFlags.Instance | BindingFlags.NonPublic)
+				typeof(Output).GetMethod(nameof(Output.OpenForEach), BindingFlags.Instance | BindingFlags.NonPublic),
+				Expression.Constant(collectionAlias)
 			);
 
 			Expression forMoveNextStart = Expression.Call(

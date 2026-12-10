@@ -184,7 +184,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 						// authoring error), per the capture contract.
 						bool isDeclaredParameter = id.IsParameter
 							|| (id.SymbolTable?.CurrentActionParameterNames?.Contains(id.Name) ?? false);
-						values.Add(new TypedValuePlaceholder(arg.ComputeType(), id.Name, isDeclaredParameter));
+						values.Add(new TypedValuePlaceholder(arg.ComputeType(), id.Name, isDeclaredParameter, id.IsLocalVariable));
 					}
 				}
 				else

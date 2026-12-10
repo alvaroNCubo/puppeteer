@@ -22,7 +22,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 	/// <para>
 	/// Threading model: backed by <see cref="AsyncLocal{T}"/> so the context
 	/// flows correctly across <c>Task.Run</c> and <c>await</c> boundaries.
-	/// <c>StageV2.PerformCmd</c> wraps the call in <c>using
+	/// <c>StageManagerV2.PerformCmd</c> wraps the call in <c>using
 	/// FormatterContext.Push(...)</c> before <c>Task.Run</c>; the inner
 	/// task sees the same active formatter because AsyncLocal value is
 	/// captured by the ExecutionContext that <c>Task.Run</c> forwards.
@@ -35,14 +35,14 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 	/// </para>
 	///
 	/// <para>
-	/// When no context has been pushed (e.g. direct <c>StageHook</c> calls
+	/// When no context has been pushed (e.g. direct <c>StageManagerHook</c> calls
 	/// from <c>Stage</c> background work, or V1 paths), <see cref="Active"/>
 	/// returns <c>null</c> and <c>ExecutionOutput</c> falls back to the
 	/// default <c>JsonFormatter</c> — preserving legacy behavior.
 	/// </para>
 	///
 	/// <para>
-	/// Wire/remote forwarding limitation: when a Cast <c>StageV2</c>
+	/// Wire/remote forwarding limitation: when a Cast <c>StageManagerV2</c>
 	/// forwards a command to the Director over the transport, the
 	/// formatter context does NOT cross the wire. The Director executes
 	/// with its own formatter context (default JSON unless the Director's
@@ -53,7 +53,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 	public static class FormatterContext
 	{
 		// AsyncLocal (NOT ThreadStatic): the formatter context must flow
-		// across Task.Run / await boundaries because StageV2 dispatches
+		// across Task.Run / await boundaries because StageManagerV2 dispatches
 		// hook.PerformCmd via Task.Run. With [ThreadStatic] the value
 		// would not propagate to the worker thread.
 		private static readonly AsyncLocal<IOutputFormatter> _active = new AsyncLocal<IOutputFormatter>();

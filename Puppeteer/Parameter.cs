@@ -26,6 +26,11 @@ namespace Puppeteer
 
 		public static int In = 1;
 		public static int Out = 2;
+		// InOut: the caller's value is the command's INPUT and is what the journal holds; the
+		// value the body leaves in the slot is a RESULT handed back to the caller and is never
+		// journaled. The replay hands the input to the same body, which recomputes the result.
+		// (Journaling the result made the replay start from the output and apply the body's
+		// rewrite a second time.)
 		public static int InOut = 3;
 		public static int Eval = 4;
 
@@ -47,7 +52,7 @@ namespace Puppeteer
 			// paths cannot diverge (a slot created from DateTime[] is stored as
 			// IEnumerable<DateTime>, and a re-set with DateTime[] must normalize the same way before
 			// comparing the type).
-			this.isNullableParameter = !type.IsValueType || Nullable.GetUnderlyingType(type) != null;
+			this.isNullableParameter = IsNullableDeclaration(type);
 			this.parameterType = NormalizeParameterType(type);
 			// See IsSupportedParameterType for the design reason: a domain is reachable only as a
 			// SETTING of the puppet, so no caller may need to name one of its types.
@@ -55,6 +60,14 @@ namespace Puppeteer
 				throw new LanguageException($"Parameter '{name}' is declared as '{this.parameterType.Name}', which is not a valid parameter type. A parameter carries a primitive value: {ParameterTypeCatalog}. A domain type — class, struct or enum — is never a parameter type: naming one here means it was widened to public and the calling project took a reference on the domain assembly, when a domain is meant to reach the framework only as a setting of the puppet, by reflection. Pass a primitive instead (for example the value's name as a string, or value.ToString() in a format of your choosing) and let the script's call site coerce it, so that interpretation happens inside the actor and is journaled with the act.");
 			this.parameterModifier = parameterModifier;
 			this.instance = SymbolTable.IsolatedStorage(name, null, this.parameterType);
+		}
+
+		// Whether a DECLARED type admits null: any reference type, or Nullable<T>. Read from the
+		// raw declaration, before NormalizeParameterType erases Nullable<T> to T.
+		internal static bool IsNullableDeclaration(Type type)
+		{
+			ArgumentNullException.ThrowIfNull(type);
+			return !type.IsValueType || Nullable.GetUnderlyingType(type) != null;
 		}
 
 		internal static Type NormalizeParameterType(Type type)
@@ -303,6 +316,17 @@ namespace Puppeteer
 
 		internal bool IsNullable => this.isNullableParameter;
 
+		// The type as the caller declared it, for re-declaring this slot elsewhere: the stored
+		// ParameterType re-wrapped in Nullable<T> when the declaration was a nullable value type.
+		internal Type DeclaredType => this.isNullableParameter && this.parameterType.IsValueType
+			? typeof(Nullable<>).MakeGenericType(this.parameterType)
+			: this.parameterType;
+
+		// Set when the caller binds this slot during the current binding of a pooled Parameters
+		// (Parameters.BeginBinding / EndBinding). A slot the current caller did not bind is a
+		// leftover of an earlier caller of the same pool key, and EndBinding drops it.
+		internal bool IsBoundInCurrentBinding { get; set; }
+
 		internal bool IsEmpty => this.instance == null;
 
 		internal Program Program
@@ -423,6 +447,14 @@ namespace Puppeteer
 						{
 							type = "int";
 						}
+						// The cast resolves the language's type keywords first and domain classes
+						// after. Type.Name passes only where the CLR name equals a keyword ignoring
+						// case (Decimal, Double, Boolean, String, Char, DateTime); Int64 is not `long`,
+						// so it was looked up as a domain class named 'Int64' and refused.
+						else if (parameterType == typeof(long))
+						{
+							type = "long";
+						}
 						else if (!parameterType.IsGenericType)
 						{
 							type = parameterType.Name;
@@ -435,6 +467,10 @@ namespace Puppeteer
 							if (parameterGenericType == typeof(int))
 							{
 								type = "List<int>";
+							}
+							else if (parameterGenericType == typeof(long))
+							{
+								type = "List<long>";
 							}
 							else if (parameterGenericType == typeof(string))
 							{
@@ -511,16 +547,34 @@ namespace Puppeteer
 			if (parameterModifier != Out && parameterModifier != Eval && instance == null)
 				throw new LanguageException($"Parameter {this.name} has not been set");
 
-			if (instance.type != typeof(T))
+			// The slot stores a declared Nullable<U> as U (see NormalizeParameterType) and keeps
+			// the declaration's nullability in isNullableParameter. Reading it back as Nullable<U>
+			// is therefore the declared type, not a conversion: it is admitted exactly when the
+			// declaration was nullable, and refused for a plain value-type declaration, which
+			// never promised a null.
+			Type readAsUnderlying = Nullable.GetUnderlyingType(typeof(T));
+			bool readsAsDeclaredNullable = readAsUnderlying != null && readAsUnderlying == instance.type;
+			if (readsAsDeclaredNullable && !isNullableParameter)
+				throw new InvalidCastException($"Parameter '{name}' type mismatch: it is declared {instance.type.Name}, not nullable; read it as {instance.type.Name}");
+			if (instance.type != typeof(T) && !readsAsDeclaredNullable)
 				throw new InvalidCastException($"Parameter '{name}' type mismatch: expected {instance.type.Name}, got {typeof(T).Name}");
 
-			// An Out slot seeded with the `= null` placeholder and never assigned by the body
-			// reads back as default(T). This preserves the pre-existing "unassigned Out reads as
-			// default(T)" behavior from when the seed was `= 0` / default(T): a null value type
-			// would otherwise throw on the (T)null unboxing below. Reference-type T handles null
-			// natively (returns null), so only value types need the coalesce.
 			if (instance.value == null && typeof(T).IsValueType)
+			{
+				// A nullable value-type declaration read as Nullable<U> answers null: the caller
+				// can tell an unset slot from a slot holding default(U).
+				if (readsAsDeclaredNullable) return default(T);
+
+				// The same slot read as U has no value to give: answering default(U) would make an
+				// unset slot indistinguishable from one that holds default(U), which is the very
+				// question the nullable declaration exists to answer.
+				if (isNullableParameter)
+					throw new LanguageException($"Parameter '{name}' is declared {instance.type.Name}? and holds no value; read it as {instance.type.Name}? to test it for null");
+
+				// A plain value-type Out seeded with the `= null` placeholder and never assigned
+				// by the body reads back as default(T), as it did when the seed was default(T).
 				return default(T);
+			}
 
 			return (T)instance.value;
 		}

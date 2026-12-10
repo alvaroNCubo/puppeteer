@@ -73,13 +73,12 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			}
 		}
 
-		private static readonly CultureInfo USculture = new CultureInfo("en-US");
-
-		static ToonFormatter()
-		{
-			CultureInfo.DefaultThreadCurrentCulture = USculture;
-			CultureInfo.DefaultThreadCurrentUICulture = USculture;
-		}
+		// Every rendering below names InvariantCulture: the formats this sink emits
+		// are the framework's, so they are stated here rather than left to the
+		// culture the host runs under. The formats were already named -- what stood
+		// here was an assignment to DefaultThreadCurrent*Culture that re-decided the
+		// whole process's culture as a side effect of loading a type, and that could
+		// not run at all on a runtime built without globalization data.
 
 		public ToonFormatter() : this(useAnsi: false) { }
 
@@ -89,6 +88,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 		}
 
 		// ── Pool lifecycle ─────────────────────────────────────────────────
+
+		// TOON has no registered media type; it is UTF-8 text.
+		public string MediaType => "text/plain; charset=utf-8";
 
 		public IOutputFormatter CreateNew() => new ToonFormatter(useAnsi);
 
@@ -509,7 +511,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 			WriteKey(name);
 			WriteStructure(':');
 			sink.Append(' ');
-			WriteString(value.ToString());
+			WriteString(Convert.ToString(value, CultureInfo.InvariantCulture));
 			sink.Append('\n');
 			atLineStart = true;
 		}
@@ -560,7 +562,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Formatters
 				// not decide. Same refusal as the scalar path: values render,
 				// material does not.
 				if (!ProjectionLeaf.IsLeaf(type)) throw ProjectionLeaf.MaterialReachedTheSink(type);
-				WriteString(value.ToString());
+				WriteString(Convert.ToString(value, CultureInfo.InvariantCulture));
 			}
 		}
 

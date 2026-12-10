@@ -1,14 +1,15 @@
+using Puppeteer.Attention;
 using Puppeteer.EventSourcing.DB;
 using Puppeteer.EventSourcing.Follower;
 using Puppeteer.EventSourcing.Interpreter;
 using Puppeteer.EventSourcing.Interpreter.Formatters;
 using Puppeteer.EventSourcing.Interpreter.Libraries;
+using Puppeteer.EventSourcing.Playbill;
 using Puppeteer.Tell;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -55,7 +56,24 @@ namespace Puppeteer.EventSourcing
 			set => compiledModePolicy = value;
 		}
 
-		private string commandLineError;
+		// Iteration budget for one act, owned by the handler for the same reason as
+		// the mode above: the act it bounds is the handler's, and every Actor face
+		// sharing this handler must agree on it. The default is derived from the
+		// measured cost of a turn (see ForEachRuntime); an actor whose repertoire
+		// legitimately walks longer sequences raises it explicitly, and the raise is
+		// a decision on the record rather than a limit nobody chose.
+		private long maxForEachTurnsPerAct = Interpreter.Libraries.ForEachRuntime.DEFAULT_MAX_TURNS_PER_ACT;
+
+		internal long MaxForEachTurnsPerAct
+		{
+			get => maxForEachTurnsPerAct;
+			set
+			{
+				if (value <= 0) throw new LanguageException($"{nameof(MaxForEachTurnsPerAct)} {value} must be greater than 0: an act that may iterate nothing cannot run a 'foreach' at all.");
+				maxForEachTurnsPerAct = value;
+			}
+		}
+
 		private DateTime timeStamp;
 		private DateTime dateOfLastActivity;
 
@@ -144,6 +162,355 @@ namespace Puppeteer.EventSourcing
 			}
 		}
 
+		// ---- Attention mechanism (`remember`) ----
+		//
+		// The clock port. Default null; the host configures it (Actor.UseAttentionClock)
+		// when the actor's repertoire arms commitments. On assignment the actor registers
+		// itself as the wake handler, so the clock's knocks arrive at HandleWakeCall.
+		// Single-assignment, exactly like Transport: swapping clocks under a live actor
+		// would orphan the wakes the old one holds.
+		private IAttentionClock _attentionClock;
+		internal IAttentionClock AttentionClock
+		{
+			get => _attentionClock;
+			set
+			{
+				if (value != null && _attentionClock != null && !ReferenceEquals(value, _attentionClock))
+				{
+					throw new LanguageException("ActorHandler.AttentionClock is already configured. Re-assigning a different clock while the actor is live would orphan pending commitments. Build a new actor (or accept the same clock instance).");
+				}
+				if (value != null && !ReferenceEquals(value, _attentionClock))
+				{
+					value.RegisterWakeHandler(HandleWakeCall);
+				}
+				_attentionClock = value;
+				// The clock is usually configured AFTER the actor rehydrated (the storage
+				// is wired in the constructor path, the clock by the host afterwards), so
+				// the post-replay reconciliation found no clock to arm. Arm every pending
+				// commitment the agenda holds now; re-scheduling is idempotent.
+				if (value != null) ArmPendingCommitmentsFromAgenda();
+			}
+		}
+
+		private void ArmPendingCommitmentsFromAgenda()
+		{
+			var pending = new List<Appointment>();
+			attentionAgenda.ReadPending(pending);
+			foreach (Appointment appointment in pending)
+			{
+				ScheduleNextWake(appointment);
+			}
+		}
+
+		// The actor's own reading of the present when a knock arrives. The knock carries
+		// no time, so this is the only clock the mechanism ever consults: production reads
+		// the wall clock, tests pin it. A test seam parallel to OutboxRelay.SetOutboxStorage.
+		internal Func<DateTime> AttentionNow = () => DateTime.Now;
+
+		// The pending commitments of THIS incarnation. Never persisted and never shared
+		// with another incarnation: a rebuilt actor starts empty and RearmPendingAppointments
+		// refills it from the journal it replayed.
+		private readonly AttentionAgenda attentionAgenda = new AttentionAgenda();
+		internal AttentionAgenda AttentionAgenda => attentionAgenda;
+
+		// Post-commit drain of the commitments armed by the command that just journaled.
+		// Runs OUTSIDE the write lock and after the entry is durable, so the sentence that
+		// arms the commitment exists before the clock is asked anything — the order the
+		// tell drain keeps. The row enters the agenda first and the clock is asked second:
+		// a crash between the two costs a re-arm on the next rehydration, never a
+		// commitment, because the arming act itself is what replay rebuilds the row from.
+		private void DrainPendingArmings()
+		{
+			if (symbolTable.PendingArmingCount == 0) return;
+			while (symbolTable.TryDequeuePendingArming(out Appointment appointment))
+			{
+				attentionAgenda.Upsert(appointment);
+				ScheduleNextWake(appointment);
+			}
+		}
+
+		// Hand the clock the next activation's wait, in the actor's own frame: the
+		// scheduled instant comes from the closed-form schedule, the present from the
+		// actor's clock, and only their difference — a duration — crosses the port.
+		private void ScheduleNextWake(Appointment appointment)
+		{
+			IAttentionClock clock = _attentionClock;
+			if (clock == null) return;
+			if (!appointment.IsPending) return;
+			DateTime scheduledFor = appointment.ScheduledFor(appointment.AttemptsDone + 1);
+			TimeSpan delay = scheduledFor - AttentionNow();
+			if (delay < TimeSpan.Zero) delay = TimeSpan.Zero;
+			clock.ScheduleWake(Name, appointment.AppointmentId, delay);
+		}
+
+		// The knock. It is contentless — the clock says "wake" and the actor reads its
+		// own Now to decide. Early: not due yet, re-arm and write nothing (adjusting a
+		// cache is not an act). Due: gate on the until/while condition; if it closes the
+		// commitment, journal the terminal sentence; otherwise perform the body as an
+		// ordinary command carrying attempt/attempts/armedEntryId/scheduledFor — a real,
+		// journaled look — and arm the next one. Orphan and duplicate knocks are ignored.
+		// The clock can therefore make the actor late, never wrong: correctness lives in
+		// the journal and in this gate, liveness alone lives in the clock.
+		//
+		// A stopped actor ignores its knocks: no attempt is counted and nothing is
+		// re-armed, since this agenda dies with the instance and the rebuilt actor re-arms
+		// its commitments from the journal (RearmPendingAppointments). A stop that lands
+		// while a knock is being handled ends that knock the same way, without throwing
+		// into the clock's thread.
+		private void HandleWakeCall(WakeCall call)
+		{
+			if (IsStopped) return;
+			try
+			{
+				HandleWakeCallServing(call);
+			}
+			catch (ActorStoppedException)
+			{
+			}
+		}
+
+		private void HandleWakeCallServing(WakeCall call)
+		{
+			if (!string.Equals(call.ActorName, Name, StringComparison.Ordinal)) return;
+			if (!attentionAgenda.TryGet(call.AppointmentId, out Appointment appointment)) return;
+			if (!appointment.Settled && symbolTable.IsAppointmentSettled(appointment.AppointmentId))
+			{
+				appointment.Settled = true;
+				attentionAgenda.Upsert(appointment);
+			}
+			if (!appointment.IsPending) return;
+
+			int attempt = appointment.AttemptsDone + 1;
+			DateTime scheduledFor = appointment.ScheduledFor(attempt);
+			DateTime now = AttentionNow();
+			if (now < scheduledFor)
+			{
+				_attentionClock?.ScheduleWake(Name, appointment.AppointmentId, scheduledFor - now);
+				return;
+			}
+
+			if (appointment.ConditionKind != AttentionConditionKind.None)
+			{
+				bool holds = EvaluateAttentionCondition(appointment);
+				bool closes = appointment.ConditionKind == AttentionConditionKind.Until ? holds : !holds;
+				if (closes)
+				{
+					SettleAppointment(appointment, now);
+					return;
+				}
+			}
+
+			Parameters arguments = BuildActivationArguments(appointment, attempt, scheduledFor);
+			SymbolTable previousActivation = symbolTable.EnterAttentionActivation();
+			try
+			{
+				PerformCmd(appointment.BodyText, arguments, now);
+			}
+			catch (ActorStoppedException)
+			{
+				throw;
+			}
+			catch (Exception activationFailure)
+			{
+				// A body that misfires is still a look: the enact path journaled the
+				// attempt as one self-contained entry (or refused it with none), and a
+				// domain failure must not hang the clock. Reported, never rethrown.
+				logger.Error($"Attention: activation {attempt}/{appointment.Times} of commitment #{appointment.AppointmentId} on actor '{Name}' failed.", activationFailure);
+			}
+			finally
+			{
+				SymbolTable.ExitAttentionActivation(previousActivation);
+			}
+
+			appointment.AttemptsDone = attempt;
+			attentionAgenda.Upsert(appointment);
+			if (appointment.IsPending)
+			{
+				ScheduleNextWake(appointment);
+			}
+			else
+			{
+				EvictAttentionBodyIfUnreferenced(appointment);
+			}
+		}
+
+		// The until/while predicate is evaluated as a check under the read lock:
+		// `check(<condition>) error 'attention';` is blocked exactly when the condition
+		// is false. Nothing is journaled here — the look that follows, or the settling
+		// sentence, is what leaves the trace. The predicate reads the actor's own state
+		// and the values frozen at arming; between actors there is speech, not
+		// perception, so it cannot read another actor's.
+		private bool EvaluateAttentionCondition(Appointment appointment)
+		{
+			string checkScript = $"check({appointment.ConditionText}) error 'attention';";
+			Parameters arguments = RebuildFrozenArguments(appointment);
+			PerformChk(checkScript, arguments, out bool blocked);
+			return !blocked;
+		}
+
+		// Journal the commitment's terminal sentence, `remember settled @appointmentId;`.
+		// The gate lets RememberSettledStatement.Execute accept the mechanism's own
+		// emission while still refusing a script that tries to forge one.
+		//
+		// The id travels as an ARGUMENT, never interpolated into the text. Interpolating
+		// it was the engine doing what it forbids its authors to do: a different script
+		// string per commitment, so a new Action minted for every settlement — or, with no
+		// user parameter at all, a literal Script, which the matcher skips outright. One
+		// constant sentence means one ActionId, minted the first time an actor settles
+		// anything and reused forever after, and an entry a Reaction can observe.
+		private void SettleAppointment(Appointment appointment, DateTime now)
+		{
+			Parameters parameters = ParametersPool.Rent();
+			parameters[Parameter.In, AttentionParameters.SettledAppointmentId, typeof(long)] = appointment.AppointmentId;
+			SymbolTable previousSettling = symbolTable.EnterAttentionSettling();
+			try
+			{
+				PerformCmd($"remember settled @{AttentionParameters.SettledAppointmentId};", parameters, now);
+			}
+			finally
+			{
+				SymbolTable.ExitAttentionSettling(previousSettling);
+				ParametersPool.Return(parameters);
+			}
+			appointment.Settled = true;
+			attentionAgenda.Upsert(appointment);
+			_attentionClock?.CancelWake(Name, appointment.AppointmentId);
+			EvictAttentionBodyIfUnreferenced(appointment);
+		}
+
+		// The values frozen at arming, rebuilt through the parameter plane's own reader —
+		// the same header/blob pair a `define action` row round-trips.
+		private static Parameters RebuildFrozenArguments(Appointment appointment)
+		{
+			Parameters arguments = new Parameters(Parameters.CanonicalDeclarationsToParametersString(appointment.FrozenDeclarations));
+			arguments.LoadArguments(appointment.FrozenArguments);
+			return arguments;
+		}
+
+		// Frozen values plus the mechanism's bookkeeping. Each activation is
+		// self-contained: which attempt, of how many, of which commitment, due when.
+		private static Parameters BuildActivationArguments(Appointment appointment, int attempt, DateTime scheduledFor)
+		{
+			Parameters arguments = RebuildFrozenArguments(appointment);
+			arguments[Parameter.In, AttentionParameters.Attempt, typeof(int)] = attempt;
+			arguments[Parameter.In, AttentionParameters.Attempts, typeof(int)] = appointment.Times;
+			arguments[Parameter.In, AttentionParameters.ArmedEntryId, typeof(long)] = appointment.AppointmentId;
+			arguments[Parameter.In, AttentionParameters.ScheduledFor, typeof(DateTime)] = scheduledFor;
+			return arguments;
+		}
+
+		// An activation carries its commitment and attempt number in its arguments. Its
+		// entry is noted as a member of the commitment's group, live and on replay. On
+		// replay the attempt is noted too, so the post-rehydration reconciliation knows
+		// how far each schedule had advanced when the journal ends. Called from Perform.
+		private void NoteActivation(long entryId, Parameters parameters)
+		{
+			object armed = parameters[AttentionParameters.ArmedEntryId].GetValue();
+			object attempt = parameters[AttentionParameters.Attempt].GetValue();
+			if (armed is long armedEntryId && attempt is int attemptNumber && armedEntryId > 0 && attemptNumber > 0)
+			{
+				if (entryId > 0) attentionAgenda.NoteMember(armedEntryId, entryId);
+				if (symbolTable.RecoveringState) symbolTable.NoteReplayedAttempt(armedEntryId, attemptNumber);
+			}
+		}
+
+		// Elision is the assembler's declaration and the substrate carries it out without
+		// judging it, with one exception: it never splits a commitment. Replay rebuilds a
+		// commitment from its whole group (AttentionAgenda), so eliding part of it changes
+		// what the rebuilt subject does: without some activations it performs those
+		// attempts again, without the arming act its activations are orphaned and a
+		// pending commitment is silently lost, and without the settling sentence a closed
+		// commitment comes back. An elision that touches a commitment must therefore cover
+		// all of it (entries already elided count), and the commitment must be over: a
+		// pending one is still growing, and its arming act is what keeps it alive across
+		// a rebuild. A violating elision is refused whole, before anything is marked. The
+		// substrate does not extend it to the rest of the group either: which entries to
+		// elide is the assembler's decision, not the engine's.
+		internal void RequireElisionKeepsCommitmentsWhole(long[] entryIds, EventElisionStorage elisionStorage)
+		{
+			ArgumentNullException.ThrowIfNull(entryIds);
+			ArgumentNullException.ThrowIfNull(elisionStorage);
+			if (entryIds.Length == 0 || !attentionAgenda.HasCommitments) return;
+
+			var touched = new List<long>();
+			foreach (long entryId in entryIds)
+			{
+				attentionAgenda.ReadCommitmentsOf(entryId, touched);
+			}
+			if (touched.Count == 0) return;
+
+			var batch = new HashSet<long>(entryIds);
+			var group = new List<long>();
+			var missing = new List<long>();
+			foreach (long appointmentId in touched)
+			{
+				if (!attentionAgenda.IsOver(appointmentId))
+				{
+					throw new LanguageException($"Elision refused on actor '{Name}': it touches commitment #{appointmentId} (the 'remember' armed at entry {appointmentId}), which is still pending. A pending commitment cannot be elided: replay rebuilds it from its arming act, its activations and its settling sentence. Nothing was elided.");
+				}
+
+				group.Clear();
+				missing.Clear();
+				attentionAgenda.ReadEntriesOf(appointmentId, group);
+				foreach (long member in group)
+				{
+					if (!batch.Contains(member) && !elisionStorage.IsEventElided(member)) missing.Add(member);
+				}
+				if (missing.Count > 0)
+				{
+					throw new LanguageException($"Elision refused on actor '{Name}': it would split commitment #{appointmentId} (the 'remember' armed at entry {appointmentId}). Its entries [{string.Join(", ", group)}] are elided together or not at all, and [{string.Join(", ", missing)}] are neither in this elision nor already elided. Nothing was elided.");
+				}
+			}
+		}
+
+		// Post-rehydration reconciliation. Replay re-applied every arming act, every
+		// activation and every settling sentence into the SymbolTable's recovered set;
+		// here the pending commitments are rebuilt in the agenda and the clock is
+		// armed once for each — including those whose due time passed while the actor was
+		// down, which knock at once (delay zero) and fire in order. The substrate reports
+		// exactly what lapsed; what to do about it is the body's own business.
+		internal void RearmPendingAppointments()
+		{
+			IReadOnlyList<Appointment> recovered = symbolTable.CollectRecoveredAppointments();
+			symbolTable.ClearRecoveredArmings();
+			if (recovered.Count == 0) return;
+			foreach (Appointment appointment in recovered)
+			{
+				attentionAgenda.Upsert(appointment);
+				if (appointment.IsPending) ScheduleNextWake(appointment);
+			}
+		}
+
+		// A commitment's body is the first verb in the system born with an expiry. Every
+		// domain verb is potentially eternal — the repertoire is standing — so the command
+		// cache never needed eviction; this one does. The body leaves the cache only when
+		// NO pending commitment still shares it (#j identifies the body, not the
+		// commitment). Eviction touches memory alone: the Define stays in the journal, so
+		// a later identical body is minted again from the journal's own record.
+		private void EvictAttentionBodyIfUnreferenced(Appointment appointment)
+		{
+			var pending = new List<Appointment>();
+			attentionAgenda.ReadPending(pending);
+			foreach (Appointment other in pending)
+			{
+				if (other.AppointmentId != appointment.AppointmentId
+					&& string.Equals(other.BodyText, appointment.BodyText, StringComparison.Ordinal))
+				{
+					return;
+				}
+			}
+			_attentionClock?.CancelWake(Name, appointment.AppointmentId);
+			rwLock.EnterWriteLock();
+			try
+			{
+				actionCommands.RemoveByScript(appointment.BodyText);
+			}
+			finally
+			{
+				rwLock.ExitWriteLock();
+			}
+		}
+
 		// Ephemeral push channel (Paper 9 / OutputTarget). When set, the
 		// projection a `Program.Emit` Reaction produces — the document
 		// PerformEmit would otherwise discard — is delivered to this sink at the
@@ -151,9 +518,9 @@ namespace Puppeteer.EventSourcing
 		// sink receives the single immutable ToString, NEVER the pooled Output
 		// buffer (rule that avoids the ExecutionOutput double-return corruption).
 		// This is the ephemeral channel; the durable counterpart is the Outbox
-		// Reaction plane. Assembly-agnostic: configured via StageHook.SetOutputTarget,
+		// Reaction plane. Assembly-agnostic: configured via StageManagerHook.SetOutputTarget,
 		// exposed identically on every Choreography assembly (Performance / Ensemble
-		// / StageV2). It is handler-scoped (not AsyncLocal) because Reactions run
+		// / StageManagerV2). It is handler-scoped (not AsyncLocal) because Reactions run
 		// out-of-band on their own threads, where an AsyncLocal set by a request
 		// flow would not reach.
 		private IOutputSink outputTarget;
@@ -258,32 +625,6 @@ namespace Puppeteer.EventSourcing
 			set => symbolTable.CurrentCausationReactionName = value;
 		}
 
-		// Shadow Replay — S1 (handoff_shadow_S1_implementation.md / design §3.0).
-		// When IsShadow is on, this ActorHandler is a laboratory derivation
-		// of a production actor: it reads the real journal (replay) but
-		// writes to its OWN storage and produces NO external effect. The isolation
-		// is driven from here: a Reaction's cross-actor Tells are NOT dispatched
-		// (they are dropped in the PendingTells drain) and EnsureTransportConfigured does not
-		// require a Transport. The shadow is also not registered as a
-		// Materialization destination of the primary (it is an unregistered reader — it does not block the
-		// primary's Distill), by construction: CreateShadow never calls
-		// primary.Materialization.Register. The shadow is an actor primitive,
-		// NOT a Performance subtype — a ShadowPerformance hosts it by
-		// composition.
-		internal bool IsShadow { get; private set; }
-
-		// Shadow Replay — S3 (skip-preview). When on (only valid on a
-		// shadow), Elide reactions run in dry-run: they capture the batch in
-		// Reaction.WouldSkip but do NOT commit the elision (no
-		// MarkEventsAsElidedWithCheckpoint). Default false; turn on via EnableSkipPreview().
-		internal bool SkipPreviewEnabled { get; private set; }
-
-		internal void EnableSkipPreview()
-		{
-			if (!IsShadow) throw new LanguageException("Skip-preview (dry-run of Elide) is only valid on a shadow. Build it via actor.Shadow(cfg) / ActorHandler.CreateShadow(cfg).");
-			SkipPreviewEnabled = true;
-		}
-
 		// Trajectory-index event routing. When on, Reaction.ReplayEvent routes each event
 		// only to the Seek levels its ActionId can structurally satisfy (and that have a
 		// live predecessor cursor), instead of attempting every level. A pure performance
@@ -304,267 +645,10 @@ namespace Puppeteer.EventSourcing
 			return !optOut;
 		}
 
-		// Shadow replay source: the primary actor's journal in read-only
-		// mode. Set only on the shadow handler (via CreateShadow). The
-		// shadow reads raw records from the primary through SyncUntil and re-applies them against
-		// its own storage. null on a normal handler.
-		private DiaryStorage shadowReplaySource;
-
-		// Shadow Replay — S2 (continuous mirror). shadowingActive: the
-		// StartShadowing loop is running. shadowingTask: the mirror's background Task.
-		// SHADOW_POLL_MILLIS: poll interval for the primary's head.
-		private volatile bool shadowingActive;
-		private Task shadowingTask;
-		private const int SHADOW_POLL_MILLIS = 50;
-
-		// Shadow Replay — S1. Actor primitive: produces an isolated ActorHandler
-		// (its OWN storage, IsShadow=true) fed by replay of THIS actor's journal
-		// (the primary). Same Libraries (identical domain). Reactions are NOT
-		// cloned automatically from the primary (the builder is imperative and not
-		// serializable in S1); the caller re-declares them via cfg.ConfigureReactions
-		// with the same Theme A API pointing at the shadow.
-		//
-		// Isolation guard: the shadow's storage must be DIFFERENT from the primary's.
-		// It is validated by actor name — the shadow runs with a derived name
-		// (`<primary>-shadow-<Id>`), so that per-name backends (InMemory) or
-		// per-path-with-name backends (FileSystem) never share physical storage with the
-		// primary even if the connection matches. In addition, if the shadow's connection
-		// is literally the primary's AND the backend does not partition by name, it is
-		// rejected explicitly.
-		internal ActorHandler CreateShadow(ShadowConfig cfg)
-		{
-			ArgumentNullException.ThrowIfNull(cfg);
-			if (dairy == null) throw new LanguageException("Cannot create a shadow before the primary actor has EventSourcingStorage configured: there is no journal to replay from.");
-
-			string shadowName = this.Name + "-shadow-" + cfg.Id;
-			if (string.Equals(shadowName, this.Name, StringComparison.Ordinal))
-				throw new LanguageException("Shadow name collided with the primary actor name. This is impossible by construction (the name carries a '-shadow-' infix); if you see this, ShadowConfig.Id was empty.");
-
-			// Build the shadow actor in the SAME family (V1/V2) as the primary,
-			// with the same LibraryAssemblies (identical domain) and the same
-			// CompiledModePolicy. A shadow cannot be of a different family: the
-			// handler's rehydration branches discriminate on `actor is ActorV1`.
-			Actor shadowActor;
-			if (this.actor is ActorV1)
-				shadowActor = new ActorV1(shadowName, this.LibraryAssemblies);
-			else if (this.actor is ActorV2)
-				shadowActor = new ActorV2(shadowName, this.LibraryAssemblies);
-			else
-				throw new LanguageException($"Cannot shadow an actor of type '{this.actor.GetType().Name}': only ActorV1 and ActorV2 families are supported in S1.");
-
-			shadowActor.CompiledModePolicy = this.CompiledModePolicy;
-
-			ActorHandler shadow = shadowActor.Handler;
-			shadow.IsShadow = true;
-
-			// The shadow's OWN storage — NEVER the primary's. This wires the Diary,
-			// leaves the handler in Recovered state (IsAlive) and connects the storage to
-			// the shadow's Reactions.
-			shadow.EventSourcingStorage(cfg.ShadowStorageType, cfg.ShadowStorageConnection);
-
-			// Hard guard: the shadow's physical storage cannot be the same object
-			// as the primary's. With distinct actor names this holds by
-			// construction across the 4 backends; the assert protects against a
-			// future regression in the storage factory.
-			DiaryStorage shadowStorage = shadow.TryGetDiaryStorage();
-			DiaryStorage primaryStorage = this.TryGetDiaryStorage();
-			if (shadowStorage != null && ReferenceEquals(shadowStorage, primaryStorage))
-				throw new LanguageException("Shadow isolation violated: the shadow's storage resolved to the SAME storage instance as the primary. A shadow must write to its own storage and never touch the primary's journal.");
-
-			// Replay source = the primary's journal, read-only. The shadow reads raw
-			// records from here in SyncUntil and re-applies them against its own storage.
-			shadow.shadowReplaySource = primaryStorage;
-
-			// Reactions: the caller re-declares the ones it wants to observe + experimental ones
-			// (same Theme A API pointing at the shadow). They are not cloned automatically
-			// in S1.
-			cfg.ConfigureReactions?.Invoke(shadowActor);
-
-			return shadow;
-		}
-
 		// Accessor for the Actor wrapping this handler. Used by the SymbolTable to
 		// derive the domain's replay signal from RecoveringState (the flag exists on
 		// the ActorV1 plane only, so the derivation needs the actor's family).
 		internal Actor Actor => actor;
-
-		// Accessor for the Actor wrapping this handler. Used by the
-		// actor.Shadow(cfg) facade to build the Shadow object over the shadow actor
-		// just created by CreateShadow.
-		internal Actor ShadowActor => actor;
-
-		// Shadow Replay — S1. SyncUntil(toEntryId): replay of the primary's journal
-		// from GENESIS (EntryId 0) up to toEntryId inclusive, applied to the
-		// shadow's OWN storage. It is a CEILING, not a floor — replay ALWAYS starts at genesis
-		// because the state at toEntryId depends on the entire prior history. After
-		// SyncUntil the shadow is FORKED: it accepts local PerformCmd on its own
-		// storage (a divergent timeline). Continuous mirror (StartShadowing) is
-		// S2 and is mutually exclusive with the fork — not implemented here.
-		//
-		// V1+V2 mechanism (signed: S1 serves both families): the primary's raw
-		// records are COPIED into the shadow's storage via the structured write API
-		// (WriteScriptEntry for V1; WriteDefineEntry + WriteInvocationEntry for V2),
-		// preserving EntryId / OccurredAt / ExposeData and the V2 data
-		// (DefineStatementText + Arguments that the MaterializationRecord already carries).
-		// Then the shadow's in-memory state is rehydrated from its own storage via
-		// CatchUpFromJournal — standard rehydration handles V1 (Script) and V2
-		// (Define -> actionCommands, Invocation) uniformly. It is NOT re-executed
-		// as a new command: copy+rehydrate is cross-backend, preserves the primary's
-		// exact EntryIds, and reuses the already-proven replay machinery (the same as
-		// red-black / CatchUpFromJournal).
-		internal void SyncUntil(long toEntryId)
-		{
-			if (!IsShadow) throw new LanguageException("SyncUntil is only valid on a shadow ActorHandler. Build one via actor.Shadow(cfg) / ActorHandler.CreateShadow(cfg).");
-			if (toEntryId < 0) throw new ArgumentException("toEntryId must be non-negative", nameof(toEntryId));
-			if (shadowReplaySource == null) throw new LanguageException("Shadow replay source is not configured. This shadow was not produced by CreateShadow.");
-			if (dairy == null) throw new LanguageException("Shadow storage is not configured. Call EventSourcingStorage on the shadow before SyncUntil.");
-			if (shadowingActive) throw new LanguageException("Cannot SyncUntil while continuous shadowing is active. Continuous mirror and point-in-time fork are mutually exclusive — call StopShadowing first.");
-
-			// Copy raw records from the primary starting at GENESIS (ceiling = toEntryId) to
-			// the shadow's own storage, then rehydrate. See CopyPrimaryRecordsToShadow.
-			long lastWritten = CopyPrimaryRecordsToShadow(0, toEntryId);
-			if (lastWritten > 0)
-				CatchUpFromJournal(lastWritten);
-		}
-
-		// Shadow Replay. Copies raw records from the primary (afterEntryId exclusive;
-		// toEntryIdCap inclusive, 0 => no cap) to the shadow's OWN storage via the
-		// structured API — V1 (Script) and V2 (Define + Invocation) uniform, preserving
-		// EntryId / OccurredAt / ExposeData and the V2 data (DefineStatementText +
-		// Arguments that the MaterializationRecord already carries). Unregistered reader: it does NOT
-		// go through Materialization.Register, so it does not participate in the primary's watermark
-		// nor block its Distill. Returns the last EntryId written (0 if nothing). It does NOT
-		// rehydrate — the caller does that (CatchUpFromJournal).
-		private long CopyPrimaryRecordsToShadow(long afterEntryId, long toEntryIdCap)
-		{
-			List<Puppeteer.EventSourcing.DB.MaterializationRecord> records = new List<Puppeteer.EventSourcing.DB.MaterializationRecord>();
-			shadowReplaySource.ReadRecordsAfter(afterEntryId, records);
-
-			long lastWritten = 0;
-			foreach (var record in records)
-			{
-				if (toEntryIdCap > 0 && record.EntryId > toEntryIdCap) break;
-
-				switch (record.Kind)
-				{
-					case Puppeteer.EventSourcing.DB.MaterializationRecordKind.Script:
-						if (string.IsNullOrEmpty(record.Script))
-							throw new LanguageException($"Primary journal record at EntryId {record.EntryId} is a Script with empty text — cannot copy it into the shadow.");
-						dairy.WriteScriptEntry(record.EntryId, record.Script, record.OccurredAt, record.ExposeData);
-						break;
-
-					case Puppeteer.EventSourcing.DB.MaterializationRecordKind.Define:
-						dairy.WriteDefineEntry(record.ActionId, record.DefineStatementText, record.EntryId, record.OccurredAt, record.ExposeData);
-						break;
-
-					case Puppeteer.EventSourcing.DB.MaterializationRecordKind.Invocation:
-						dairy.WriteInvocationEntry(record.ActionId, record.EntryId, record.OccurredAt, record.Arguments, record.ExposeData);
-						break;
-
-					default:
-						throw new LanguageException($"Unknown journal record kind '{record.Kind}' at EntryId {record.EntryId}.");
-				}
-
-				lastWritten = record.EntryId;
-			}
-
-			return lastWritten;
-		}
-
-		// Shadow Replay — S4. Seeds the shadow from its replay source up to toEntryId but
-		// with a set of EntryIds marked as ELIDED before rehydrating, so that
-		// rehydration skips them (RehydrateFromEvent filters IsEventElided). Used by the
-		// elision-impact diff to build the "elided twin". Marks with sentinel reactionId
-		// 0 (rehydration only checks presence of the EntryId, not the reactionId).
-		internal void SeedElided(long toEntryId, long[] elideEntryIds)
-		{
-			if (!IsShadow) throw new LanguageException("SeedElided is only valid on a shadow ActorHandler.");
-			if (shadowReplaySource == null) throw new LanguageException("Shadow replay source is not configured.");
-			if (dairy == null) throw new LanguageException("Shadow storage is not configured.");
-
-			long lastWritten = CopyPrimaryRecordsToShadow(0, toEntryId);
-
-			if (elideEntryIds != null && elideEntryIds.Length > 0)
-			{
-				DiaryStorage storage = TryGetDiaryStorage();
-				if (storage != null && storage.EventElisionStorage != null)
-					// positive sentinel reactionId (MarkEventsAsElided requires > 0). The twin
-					// has no real reactions, so it does not collide; rehydration only
-					// checks presence of the EntryId, not the reactionId.
-					storage.EventElisionStorage.MarkEventsAsElided(elideEntryIds, 1, DateTime.UtcNow);
-			}
-
-			if (lastWritten > 0)
-				CatchUpFromJournal(lastWritten);
-		}
-
-		internal bool IsShadowingActive => shadowingActive;
-
-		// Shadow Replay — S2. StartShadowing(): continuous mirror — a background loop
-		// that follows the primary's head in near-real-time (incremental pull of new
-		// records + rehydration). Mutually exclusive with the SyncUntil fork. Lossy
-		// by design (B.2): if an iteration fails, it is retried on the next one. Guarded
-		// against double-start. Stop via StopShadowing() (called by the Shadow's Dispose).
-		internal void StartShadowing()
-		{
-			if (!IsShadow) throw new LanguageException("StartShadowing is only valid on a shadow ActorHandler. Build one via actor.Shadow(cfg) / ActorHandler.CreateShadow(cfg).");
-			if (shadowReplaySource == null) throw new LanguageException("Shadow replay source is not configured. This shadow was not produced by CreateShadow.");
-			if (dairy == null) throw new LanguageException("Shadow storage is not configured. Call EventSourcingStorage on the shadow before StartShadowing.");
-			if (shadowingActive) throw new LanguageException("This shadow is already shadowing (continuous mirror).");
-
-			shadowingActive = true;
-			shadowingTask = Task.Run(() => ShadowingLoop());
-		}
-
-		internal void StopShadowing()
-		{
-			shadowingActive = false;
-			Task task = shadowingTask;
-			shadowingTask = null;
-			if (task != null)
-			{
-				try { task.Wait(TimeSpan.FromSeconds(5)); }
-				catch { }
-			}
-		}
-
-		private void ShadowingLoop()
-		{
-			while (shadowingActive)
-			{
-				try
-				{
-					long from = this.EntryId;
-					long lastWritten = CopyPrimaryRecordsToShadow(from, 0);
-					if (lastWritten > from)
-						CatchUpFromJournal(lastWritten);
-				}
-				catch
-				{
-					// Lossy by design: a transient failure does not stop the mirror;
-					// the next iteration retries from this.EntryId.
-				}
-
-				if (shadowingActive)
-					Thread.Sleep(SHADOW_POLL_MILLIS);
-			}
-		}
-
-		// Shadow Replay — S1. TTL kill-all of the shadow's storage. Applies only to a
-		// shadow handler (IsShadow). For the InMemory backend it clears the shadow
-		// actor's shared event list (its name is unique, it does not touch the primary).
-		// For FileSystem/SQL, physical deletion of the schema/PVC is the
-		// host/operator's responsibility (S6 K8s) — here it is a silent no-op (a
-		// production DB is not deleted by accident). Idempotent.
-		internal void TryClearShadowStorage()
-		{
-			if (!IsShadow) return;
-			DiaryStorage storage = dairy?.Storage;
-			if (storage is DiaryStorageInMemory inMemory)
-			{
-				inMemory.Clear();
-			}
-		}
 
 		// Sentinel reaction id used when the framework emits MarkEventsAsElided
 		// for the tell+ack pair. The elision API requires reactionId > 0; real
@@ -601,92 +685,127 @@ namespace Puppeteer.EventSourcing
 				return;
 			}
 
-			rwLock.EnterWriteLock();
+			if (symbolTable.IsTellEnvelopeIdAcked(envelope.Id))
+			{
+				Debug.WriteLine($"[Tell.Ack] duplicate ack '{envelope.Id}' from {envelope.Addressee}({envelope.AddresseeInstanceId}) — already acked previously.");
+				return;
+			}
+
+			// Without a Diary the ack survives only in memory: there is no journal to
+			// perform against, so the dedup set is updated directly.
+			if (dairy == null)
+			{
+				symbolTable.MarkTellEnvelopeIdAcked(envelope.Id);
+				return;
+			}
+
+			// The sentence is performed, not written: one canonical text with the values as
+			// arguments, so the actor mints its ack Action once and every ack after that is
+			// an invocation of it — read through this entry's arguments like any other act,
+			// instead of lifted as literals out of a Script the matcher only sees through a
+			// carve-out. Marking the envelope acked and eliding the {tell, ack} pair now
+			// happen inside DeliveredStatement, which is also what replay runs.
+			//
+			// The duplicate check above is outside any lock, so two acks for the same
+			// envelope arriving at once could both pass it. That is the transport's own
+			// at-least-once shape, and it is harmless here: a second ack sentence replays
+			// to the same state, since marking an envelope acked is idempotent.
+			Parameters parameters = ParametersPool.Rent();
+			parameters[Parameter.In, DeliveredParameters.EnvelopeId, typeof(string)] = envelope.Id;
+			parameters[Parameter.In, DeliveredParameters.Addressee, typeof(string)] = envelope.Addressee;
+			if (!string.IsNullOrEmpty(envelope.AddresseeInstanceId))
+			{
+				parameters[Parameter.In, DeliveredParameters.AddresseeInstance, typeof(string)] = envelope.AddresseeInstanceId;
+			}
+
+			SymbolTable previousIngestion = symbolTable.EnterDeliveredIngestion();
 			try
 			{
-				if (symbolTable.IsTellEnvelopeIdAcked(envelope.Id))
-				{
-					Debug.WriteLine($"[Tell.Ack] duplicate ack '{envelope.Id}' from {envelope.Addressee}({envelope.AddresseeInstanceId}) — already acked previously.");
-					return;
-				}
-
-				// The validation set update happens even when there is no Diary
-				// configured (e.g. tests that exercise dedup logic in isolation).
-				// Without a Diary the ack survives only in-memory; with one it is
-				// also persisted as a tell-ack sentence for replay reconstruction.
-				symbolTable.MarkTellEnvelopeIdAcked(envelope.Id);
-
-				if (dairy != null)
-				{
-					string ackSentence = RenderAckSentence(envelope);
-					long ackEntryId = TakeAndIncrementEntryId();
-					// The ack does not originate from a user-issued PerformCmd, so
-					// the log line uses the default IP / anonymous user. The journal
-					// sentence still reads as a regular tell ack — the actor's own
-					// causation, not anyone else's command.
-					DateTime now = DateTime.Now;
-					dairy.WriteScriptEntry(ackEntryId, ackSentence, now, exposeData: null);
-
-					// Plan 6 (A): elide the {tell, ack} pair when the tell entry
-					// was single-tell. Multi-statement entries on either side are
-					// left intact — eliding them would discard non-tell siblings.
-					// The ack entry itself is always single-statement (we just
-					// wrote one ack sentence), so the only gating condition is
-					// whether the originating tell entry qualifies.
-					if (symbolTable.TryLookupTellEntryId(envelope.Id, out long tellEntryId)
-						&& symbolTable.IsSingleTellEntry(tellEntryId))
-					{
-						EventElisionStorage elisionStorage = dairy.Storage?.EventElisionStorage;
-						if (elisionStorage != null)
-						{
-							elisionStorage.MarkEventsAsElided(
-								new long[] { tellEntryId, ackEntryId },
-								TELL_PAIR_ELISION_REACTION_ID,
-								now);
-						}
-					}
-				}
+				PerformCmd(RenderDeliveredSentence(envelope), parameters, DateTime.Now);
 			}
 			finally
 			{
-				rwLock.ExitWriteLock();
-				// Post-commit fan-out outside the exclusive section (see PerformCmd).
-				dairy?.DrainPendingRecordNotifications();
+				SymbolTable.ExitDeliveredIngestion(previousIngestion);
+				ParametersPool.Return(parameters);
 			}
 		}
 
-		// Plan 6 (A) replay-path hook: invoked from TellAckStatement.Execute when
+		// The canonical ack sentence: one text for every ack, the values as arguments.
+		internal static class DeliveredParameters
+		{
+			internal const string EnvelopeId = "envelopeId";
+			internal const string Addressee = "addressee";
+			internal const string AddresseeInstance = "addresseeInstance";
+		}
+
+		// Plan 6 (A) replay-path hook: invoked from DeliveredStatement.Execute when
 		// the journal replays an ack whose live MarkEventsAsElided call may have
 		// been interrupted before writing the elision marker. Re-emits the
 		// elision so storage converges on the elided state regardless of when
 		// the interruption happened. Idempotent.
+		//
+		// A tell uttered by an activation of a commitment is not elided: its entry is a
+		// member of the commitment's group, and eliding it alone would make a rebuilt
+		// subject perform that attempt again (RequireElisionKeepsCommitmentsWhole). This
+		// elision is the substrate's own, not a declaration of the assembler, so it is
+		// withheld rather than refused; the pair simply stays in the journal.
 		internal void TryEmitTellPairElision(long tellEntryId, long ackEntryId)
 		{
 			EventElisionStorage elisionStorage = dairy?.Storage?.EventElisionStorage;
 			if (elisionStorage == null) return;
-			elisionStorage.MarkEventsAsElided(
+			if (attentionAgenda.HasCommitments)
+			{
+				var commitments = new List<long>(1);
+				attentionAgenda.ReadCommitmentsOf(tellEntryId, commitments);
+				if (commitments.Count > 0) return;
+			}
+			// Recomputable: the pair is already in the journal, and replaying the ack
+			// emits this marker again if a crash loses it.
+			elisionStorage.MarkRecomputableEventsAsElided(
 				new long[] { tellEntryId, ackEntryId },
 				TELL_PAIR_ELISION_REACTION_ID,
 				DateTime.Now);
 		}
 
+		// Tell pairs whose ack entry is being journaled by the command in progress. They
+		// are elided once that entry is written (RunPostCommitHousekeeping) and dropped if
+		// the command fails. Touched only under the write lock.
+		private readonly List<(long TellEntryId, long AckEntryId)> deferredTellPairElisions = new List<(long, long)>(1);
+
+		internal void DeferTellPairElision(long tellEntryId, long ackEntryId)
+		{
+			deferredTellPairElisions.Add((tellEntryId, ackEntryId));
+		}
+
+		private void EmitDeferredTellPairElisions(long ackEntryId)
+		{
+			for (int i = deferredTellPairElisions.Count - 1; i >= 0; i--)
+			{
+				(long tellEntryId, long deferredAckEntryId) = deferredTellPairElisions[i];
+				if (deferredAckEntryId != ackEntryId) continue;
+				deferredTellPairElisions.RemoveAt(i);
+				TryEmitTellPairElision(tellEntryId, deferredAckEntryId);
+			}
+		}
+
+		private void DiscardDeferredTellPairElisions(long ackEntryId)
+		{
+			deferredTellPairElisions.RemoveAll(pair => pair.AckEntryId == ackEntryId);
+		}
+
 		// Render the canonical ack sentence:
-		//   `tell ack '<id>' from <Addressee>('<instanceId>');`  (instance named), or
-		//   `tell ack '<id>' from <Addressee>;`                  (role only)
-		// — same shape TellAckStatement.Write produces, kept in lockstep so that the
+		//   `delivered '<id>' to <Addressee>('<instanceId>');`  (instance named), or
+		//   `delivered '<id>' to <Addressee>;`                  (role only)
+		// — same shape DeliveredStatement.Write produces, kept in lockstep so that the
 		// journal and live-emitted entries are indistinguishable.
-		private static string RenderAckSentence(AckEnvelope envelope)
+		private static string RenderDeliveredSentence(AckEnvelope envelope)
 		{
 			StringBuilder sb = new StringBuilder(64);
-			sb.Append("tell ack '");
-			sb.Append(envelope.Id);
-			sb.Append("' from ");
-			sb.Append(envelope.Addressee);
+			sb.Append("delivered @").Append(DeliveredParameters.EnvelopeId);
+			sb.Append(" to @").Append(DeliveredParameters.Addressee);
 			if (!string.IsNullOrEmpty(envelope.AddresseeInstanceId))
 			{
-				sb.Append("('");
-				sb.Append(envelope.AddresseeInstanceId);
-				sb.Append("')");
+				sb.Append("(@").Append(DeliveredParameters.AddresseeInstance).Append(")");
 			}
 			sb.Append(";");
 			return sb.ToString();
@@ -715,64 +834,81 @@ namespace Puppeteer.EventSourcing
 				return;
 			}
 
-			rwLock.EnterWriteLock();
+			// Terminal-fate precedence: an envelope already acked is delivered, so a
+			// later failure report is stale. The rule is enforced again inside the
+			// sentence, which is what makes it hold on replay too.
+			if (symbolTable.IsTellEnvelopeIdAcked(failure.Id))
+			{
+				Debug.WriteLine($"[Tell.Failure] stale non-acknowledgement '{failure.Id}' (witness '{failure.Witness}') - already acked; delivered wins.");
+				return;
+			}
+
+			if (symbolTable.IsTellEnvelopeIdUndelivered(failure.Id))
+			{
+				Debug.WriteLine($"[Tell.Failure] duplicate non-acknowledgement '{failure.Id}' (witness '{failure.Witness}') - already recorded.");
+				return;
+			}
+
+			// The verdict is LOGICAL: it names the addressee A did not hear from, never
+			// the transport. The witness (which broker testified) is provenance for
+			// telemetry only - logged here, never journaled.
+			if (!string.IsNullOrEmpty(failure.Witness))
+			{
+				Debug.WriteLine($"[Tell.Failure] non-acknowledgement '{failure.Id}' for addressee '{failure.Addressee}' testified by '{failure.Witness}'{(string.IsNullOrEmpty(failure.Reason) ? string.Empty : $" ({failure.Reason})")}.");
+			}
+
+			// Without a Diary the verdict survives only in memory: there is no journal to
+			// perform against, so the terminal-fate set is updated directly.
+			if (dairy == null)
+			{
+				symbolTable.MarkTellEnvelopeIdUndelivered(failure.Id);
+				return;
+			}
+
+			// The verdict is performed, not written: one canonical text with the values as
+			// arguments, so the actor mints this Action once and every verdict after that is
+			// an invocation of it. Recording the terminal fate now happens inside
+			// UndeliveredStatement, which is also what replay runs, so the live and
+			// replay paths cannot drift. PerformCmd takes the write lock.
+			//
+			// The checks above are outside any lock, so two failure reports for one envelope
+			// could both pass them. That is harmless: a second verdict sentence replays to
+			// the same state, since recording a terminal fate is idempotent.
+			Parameters parameters = ParametersPool.Rent();
+			parameters[Parameter.In, UndeliveredParameters.EnvelopeId, typeof(string)] = failure.Id;
+			parameters[Parameter.In, UndeliveredParameters.Addressee, typeof(string)] = string.IsNullOrEmpty(failure.Addressee) ? UNKNOWN_ADDRESSEE : failure.Addressee;
+
+			SymbolTable previousIngestion = symbolTable.EnterUndeliveredIngestion();
 			try
 			{
-				// Terminal-fate precedence: an envelope already acked is delivered —
-				// a later failure report is stale and must not overwrite the verdict.
-				if (symbolTable.IsTellEnvelopeIdAcked(failure.Id))
-				{
-					Debug.WriteLine($"[Tell.Failure] stale non-acknowledgement '{failure.Id}' (witness '{failure.Witness}') — already acked; delivered wins.");
-					return;
-				}
-
-				if (symbolTable.IsTellEnvelopeIdNotDelivered(failure.Id))
-				{
-					Debug.WriteLine($"[Tell.Failure] duplicate non-acknowledgement '{failure.Id}' (witness '{failure.Witness}') — already recorded.");
-					return;
-				}
-
-				// The verdict is LOGICAL: it names the addressee A did not hear from,
-				// never the transport. The witness (which broker testified) is
-				// provenance for telemetry only — logged here, never journaled.
-				if (!string.IsNullOrEmpty(failure.Witness))
-				{
-					Debug.WriteLine($"[Tell.Failure] non-acknowledgement '{failure.Id}' for addressee '{failure.Addressee}' testified by '{failure.Witness}'{(string.IsNullOrEmpty(failure.Reason) ? string.Empty : $" ({failure.Reason})")}.");
-				}
-
-				symbolTable.MarkTellEnvelopeIdNotDelivered(failure.Id);
-
-				if (dairy != null)
-				{
-					string sentence = RenderUnacknowledgedSentence(failure.Id, failure.Addressee);
-					long entryId = TakeAndIncrementEntryId();
-					DateTime now = DateTime.Now;
-					dairy.WriteScriptEntry(entryId, sentence, now, exposeData: null);
-				}
+				PerformCmd(RenderUndeliveredSentence(), parameters, DateTime.Now);
 			}
 			finally
 			{
-				rwLock.ExitWriteLock();
-				// Post-commit fan-out outside the exclusive section (see PerformCmd).
-				dairy?.DrainPendingRecordNotifications();
+				SymbolTable.ExitUndeliveredIngestion(previousIngestion);
+				ParametersPool.Return(parameters);
 			}
 		}
 
-		// Render the canonical logical non-acknowledgement sentence:
-		// `tell '<id>' unacknowledged by <Addressee>;` — same shape
-		// TellUnacknowledgedStatement.Write produces, kept in lockstep so the
-		// journal and live-emitted entries are indistinguishable. No transport name
-		// appears: A asserts only what it observed (the absence of an acknowledgement
-		// from the addressee).
-		private static string RenderUnacknowledgedSentence(string envelopeId, string addressee)
+		// The addressee A could not name. The verdict still has to say who it did not
+		// hear from, so a missing role becomes this rather than an empty argument.
+		private const string UNKNOWN_ADDRESSEE = "Unknown";
+
+		// The canonical non-delivery sentence: one text for every verdict, the values as
+		// arguments. Same shape UndeliveredStatement.Write produces, kept in
+		// lockstep so the journal and live-emitted entries are indistinguishable. No
+		// transport name appears: A asserts only what it observed, the absence of an
+		// acknowledgement from the addressee.
+		internal static class UndeliveredParameters
 		{
-			StringBuilder sb = new StringBuilder(64);
-			sb.Append("tell '");
-			sb.Append(envelopeId);
-			sb.Append("' unacknowledged by ");
-			sb.Append(string.IsNullOrEmpty(addressee) ? "Unknown" : addressee);
-			sb.Append(";");
-			return sb.ToString();
+			internal const string EnvelopeId = "envelopeId";
+			internal const string Addressee = "addressee";
+		}
+
+		private static string RenderUndeliveredSentence()
+		{
+			return "undelivered @" + UndeliveredParameters.EnvelopeId
+				+ " to @" + UndeliveredParameters.Addressee + ";";
 		}
 
 		// Plan 10 of the Tell primitive roadmap: post-rehydration tell-fate
@@ -797,9 +933,6 @@ namespace Puppeteer.EventSourcing
 		// subsequent rehydration, so the transport is cited at most once per tell.
 		internal void RecoverPendingTells()
 		{
-			// Shadow isolation (S1): a shadow produces zero external effect; it
-			// neither cites a transport nor journals verdicts on recovery.
-			if (IsShadow) return;
 			ITransport transport = _transport;
 			if (transport == null) return; // No delivery authority to testify.
 			if (dairy == null) return;     // No journal to record the verdict into.
@@ -852,31 +985,13 @@ namespace Puppeteer.EventSourcing
 		public ActorFollower CreateFollower(int followerId)
 		{
 			ActorFollower result = ActorFollower.CreateFollowerWithActor(this.actor, followerId);
-
-			var culture = new CultureInfo("en-US");
-			CultureInfo.DefaultThreadCurrentCulture = culture;
-			CultureInfo.DefaultThreadCurrentUICulture = culture;
-
 			return result;
 		}
 
 		public ActorFollower CreateFollowerWithoutActor(int followerId)
 		{
 			ActorFollower result = ActorFollower.CreateFollowerWithoutActor(this.actor, followerId);
-
-			var culture = new CultureInfo("en-US");
-			CultureInfo.DefaultThreadCurrentCulture = culture;
-			CultureInfo.DefaultThreadCurrentUICulture = culture;
-
 			return result;
-		}
-
-		internal string CommandLineError
-		{
-			get
-			{
-				return this.commandLineError;
-			}
 		}
 
 		internal DateTime CurrentTimeStamp
@@ -948,6 +1063,10 @@ namespace Puppeteer.EventSourcing
 
 			dairy = new Diary(dbType, connection, eventJournalClient: this);
 			WireRecordNotificationDeferral(dairy);
+			// Before the replay below, so that the replay can be judged against the
+			// verdicts the live run left (JudgeAgainstTheRecord). Replay itself writes
+			// nothing to the plane.
+			ConfigureMisfirePlane(dbType, connection);
 
 			Console.WriteLine($"Starting {this.GetType()}'s Actor");
 
@@ -961,6 +1080,12 @@ namespace Puppeteer.EventSourcing
 			// cleared) so it is a deliberate post-rehydration action, never part of
 			// the replay.
 			RecoverPendingTells();
+
+			// Attention mechanism: replay has re-applied every arming, activation and
+			// settling sentence; rebuild the pending commitments and arm the clock once
+			// for each. Deliberately after replay (RecoveringState cleared), so the clock
+			// is never asked to knock for history.
+			RearmPendingAppointments();
 
 			// Blessed default: the reactions' canonical checkpoint store derives from
 			// the actor's own storage — durable exactly when the actor is durable, and
@@ -997,14 +1122,374 @@ namespace Puppeteer.EventSourcing
 
 			dairy = new Diary(dbType, connection, eventJournalClient: actorFollower);
 			WireRecordNotificationDeferral(dairy);
+			ConfigureMisfirePlane(dbType, connection);
 
 			long lastProcessedEntryId = EventSourcingStorage(dairy);
 
 			dairy.SaveLastProcessedEntryId(actorFollower.FollowerId, lastProcessedEntryId);
 		}
 
+		private MisfirePlane misfirePlane;
+
+		// Whether this actor keeps its misfire verdicts past the process. Off by
+		// default: the notification always fires, but retaining it is a storage
+		// decision the operator makes, not one the engine makes for them.
+		internal bool MisfirePlaneEnabled => misfirePlane != null;
+
+		// Opt-in lives in the connection string rather than in an API call so that it
+		// can be turned on for an actor whose host code cannot be changed, and so that
+		// it covers every entry path -- replay and follower catch-up included -- rather
+		// than only the ones that build a fluent invocation.
+		private void ConfigureMisfirePlane(DatabaseType dbType, string connection)
+		{
+			if (!StorageConnectionString.Extract(connection).MisfirePlaneEnabled) return;
+
+			misfirePlane = new MisfirePlane(dbType, connection, this.Name, this.Logger);
+			MisfireObserved += misfirePlane.Record;
+		}
+
+		// Reads of the plane. Replay never asks a verdict WHETHER to re-execute an entry:
+		// that would make the plane an input to the reconstruction of state, and the
+		// journal would stop being the only thing that decides what the actor is. It
+		// re-executes every entry unchanged and asks the plane afterwards whether the
+		// outcome it observed is the one the live run observed (ContradictsTheRecord).
+		// The answer decides whether the rebuilt state may be SERVED, never what it holds.
+		internal bool TryReadMisfire(long entryId, out Misfire misfire)
+		{
+			if (misfirePlane == null)
+			{
+				misfire = null;
+				return false;
+			}
+
+			return misfirePlane.TryRead(entryId, out misfire);
+		}
+
+		internal void ReadMisfiresAfter(long afterEntryId, List<Misfire> result)
+		{
+			ArgumentNullException.ThrowIfNull(result);
+
+			if (misfirePlane == null) return;
+
+			misfirePlane.ReadAfter(afterEntryId, result);
+		}
+
+		// The entries the plane holds a verdict for, collected once per replay so the
+		// entries that succeed can be checked against the record without a store read
+		// each. Empty when the plane is off.
+		private HashSet<long> CollectHeldVerdictIds()
+		{
+			var ids = new HashSet<long>();
+			if (misfirePlane != null) misfirePlane.CollectEntryIds(ids);
+			return ids;
+		}
+
+		private enum ReplayJudgement
+		{
+			// The outcome is the one the record accounts for.
+			Consistent,
+			// The outcome contradicts the record: the replay suspends here.
+			Contradiction,
+			// A failure the plane cannot yet account for, on a fenced replica whose
+			// source is still delivering verdicts: noted, and judged when the verdict
+			// arrives or at the handover.
+			AwaitingVerdict
+		}
+
+		// What a re-execution outcome says against the record, for an ActorV2 Action
+		// whose journaled text is immutable. `failure` is null when the act re-executed
+		// without throwing. `observed` carries the verdict derived from the failure (null
+		// when there was none); it is compared and, on a fenced replica, noted -- never
+		// written to the plane, which holds only what the live run observed.
+		//
+		// The record is consulted, never obeyed: the act has already been re-executed
+		// when this runs. Under a deterministic domain the same act fails the same way
+		// or not at all, so a failure the plane does not hold, a failure other than the
+		// one held, and a success where a verdict is held are each a change of the
+		// domain version between the live run and this replay -- the one thing the
+		// journal cannot carry and the one thing a release must not ship unnoticed.
+		// Without the plane a failure cannot be classified: the join path treats that as
+		// a contradiction (no oracle, no promotion); a primary keeps its permissive replay.
+		//
+		// One case is decided by where the replica stands rather than by the record. A
+		// primary writes the entry, releases its exclusive section, and only then records
+		// the verdict, so a replica reading the same store can re-execute the entry in
+		// between; and a replica with a store of its own receives the verdict on a channel
+		// that trails the entry by construction. For a FENCED replica the absence of a
+		// verdict is therefore not final: the failure is noted and awaited, never
+		// re-executed (a misfire leaves its partial mutation in memory), and judged when
+		// the verdict arrives (ApplyReplicatedMisfire) or when the handover closes
+		// (ReconcileReplayOutcomes). For a primary nothing is still to arrive, and the
+		// absence is the contradiction.
+		private ReplayJudgement JudgeAgainstTheRecord(long entryId, DateTime occurredAt, Exception failure, string commandErrorLine,
+			bool strictWithoutOracle, HashSet<long> heldVerdictIds, out ReplaySuspension suspension, out Misfire observed)
+		{
+			ArgumentNullException.ThrowIfNull(commandErrorLine);
+			ArgumentNullException.ThrowIfNull(heldVerdictIds);
+
+			suspension = null;
+			observed = null;
+
+			if (failure == null)
+			{
+				if (!heldVerdictIds.Contains(entryId) || !TryReadMisfire(entryId, out Misfire heldForSuccess)) return ReplayJudgement.Consistent;
+
+				suspension = new ReplaySuspension(ReplaySuspensionKind.MisfireNoLongerReproduces, entryId, heldForSuccess.Describe(), string.Empty);
+				return ReplayJudgement.Contradiction;
+			}
+
+			observed = Misfire.From(this.Name, entryId, occurredAt, failure, commandErrorLine);
+
+			if (!MisfirePlaneEnabled)
+			{
+				if (!strictWithoutOracle) return ReplayJudgement.Consistent;
+
+				suspension = new ReplaySuspension(ReplaySuspensionKind.UnverifiableFailure, entryId, string.Empty, observed.Describe());
+				return ReplayJudgement.Contradiction;
+			}
+
+			// The store rather than the collected ids: on a shared store the primary may
+			// have recorded this verdict after the ids were collected.
+			if (!TryReadMisfire(entryId, out Misfire held))
+			{
+				if (fenced)
+				{
+					NoteObservedFailure(observed, awaited: true);
+					return ReplayJudgement.AwaitingVerdict;
+				}
+
+				suspension = new ReplaySuspension(ReplaySuspensionKind.UnrecordedFailure, entryId, string.Empty, observed.Describe());
+				return ReplayJudgement.Contradiction;
+			}
+
+			if (held.SameFailureAs(observed))
+			{
+				if (fenced) NoteObservedFailure(observed, awaited: false);
+				return ReplayJudgement.Consistent;
+			}
+
+			suspension = new ReplaySuspension(ReplaySuspensionKind.DifferentFailure, entryId, held.Describe(), observed.Describe());
+			return ReplayJudgement.Contradiction;
+		}
+
+		// The ledger of a fenced replica: what it observed while replaying, kept so a
+		// verdict that arrives later, or never, can be judged against it. Only misfires
+		// are kept (a small set), plus the legacy Script entries of the window, whose
+		// verdicts the replica derives itself and must not mistake for a primary's
+		// verdict on an act it applied whole. Guarded because the verdicts arrive on the
+		// replication thread while the drain runs on another.
+		private readonly object replayLedgerGate = new object();
+		private readonly Dictionary<long, Misfire> failuresObservedWhileFenced = new Dictionary<long, Misfire>();
+		private readonly HashSet<long> verdictsAwaited = new HashSet<long>();
+		private readonly HashSet<long> legacyEntriesWhileFenced = new HashSet<long>();
+		// The first entry replayed under the fence: the window the ledger speaks for.
+		private long fencedFromEntryId = long.MaxValue;
+
+		private void NoteObservedFailure(Misfire observed, bool awaited)
+		{
+			lock (replayLedgerGate)
+			{
+				failuresObservedWhileFenced[observed.EntryId] = observed;
+				if (awaited) verdictsAwaited.Add(observed.EntryId);
+				else verdictsAwaited.Remove(observed.EntryId);
+			}
+		}
+
+		private void NoteLegacyEntryWhileFenced(long entryId)
+		{
+			lock (replayLedgerGate) legacyEntriesWhileFenced.Add(entryId);
+		}
+
+		// Failures a fenced replica observed that no verdict has accounted for yet.
+		internal int VerdictsAwaitedCount
+		{
+			get { lock (replayLedgerGate) return verdictsAwaited.Count; }
+		}
+
+		// A primary's verdict delivered to a replica that keeps a store of its own (the
+		// channel is the host's: it subscribes to the primary's MisfireObserved and hands
+		// each verdict here). Judged against the ledger before it is held: the verdict
+		// resolves an awaited failure, contradicts the failure observed, or speaks of an
+		// act this replica applied whole. A verdict for an entry not yet replayed is
+		// simply held, and the replay finds it when it gets there.
+		internal void ApplyReplicatedMisfire(Misfire misfire)
+		{
+			ArgumentNullException.ThrowIfNull(misfire);
+			if (misfirePlane == null)
+				throw new LanguageException($"Actor '{Name}' cannot hold a replicated verdict: its misfire plane is off. Opt in with 'misfires=on' in the storage connection string.");
+
+			ReplaySuspension contradiction = null;
+			lock (replayLedgerGate)
+			{
+				long entryId = misfire.EntryId;
+				if (failuresObservedWhileFenced.TryGetValue(entryId, out Misfire observed))
+				{
+					if (misfire.SameFailureAs(observed)) verdictsAwaited.Remove(entryId);
+					else contradiction = new ReplaySuspension(ReplaySuspensionKind.DifferentFailure, entryId, misfire.Describe(), observed.Describe());
+				}
+				else if (fenced && entryId >= fencedFromEntryId && entryId <= this.EntryId && !legacyEntriesWhileFenced.Contains(entryId))
+				{
+					contradiction = new ReplaySuspension(ReplaySuspensionKind.MisfireNoLongerReproduces, entryId, misfire.Describe(), string.Empty);
+				}
+			}
+
+			if (contradiction != null)
+			{
+				catchUpFailed = true;
+				throw LatchReplaySuspension(contradiction, new LanguageException(contradiction.Message));
+			}
+
+			misfirePlane.Record(misfire);
+		}
+
+		// Judges what the ledger holds against what the plane holds for the fenced
+		// window. Run at the end of a catch-up (a verdict may have landed since the entry
+		// was replayed) and at the handover, where `closing` makes a still-missing
+		// verdict final: the primary never had one, so the act did not fail live.
+		// Returns null when nothing contradicts; a replica that is not promoted (a
+		// mirror at another site) simply keeps waiting for what is still missing.
+		internal ReplaySuspension ReconcileReplayOutcomes(bool closing)
+		{
+			if (misfirePlane == null) return null;
+
+			var heldIds = new List<long>();
+			var collected = new HashSet<long>();
+			misfirePlane.CollectEntryIds(collected);
+			heldIds.AddRange(collected);
+			heldIds.Sort();
+
+			lock (replayLedgerGate)
+			{
+				foreach (long entryId in heldIds)
+				{
+					if (entryId < fencedFromEntryId || entryId > this.EntryId) continue;
+					if (!TryReadMisfire(entryId, out Misfire held)) continue;
+
+					if (failuresObservedWhileFenced.TryGetValue(entryId, out Misfire observed))
+					{
+						if (!held.SameFailureAs(observed))
+							return new ReplaySuspension(ReplaySuspensionKind.DifferentFailure, entryId, held.Describe(), observed.Describe());
+						verdictsAwaited.Remove(entryId);
+						continue;
+					}
+
+					if (legacyEntriesWhileFenced.Contains(entryId)) continue;
+
+					return new ReplaySuspension(ReplaySuspensionKind.MisfireNoLongerReproduces, entryId, held.Describe(), string.Empty);
+				}
+
+				if (!closing || verdictsAwaited.Count == 0) return null;
+
+				long first = long.MaxValue;
+				foreach (long entryId in verdictsAwaited) first = Math.Min(first, entryId);
+				return new ReplaySuspension(ReplaySuspensionKind.UnrecordedFailure, first, string.Empty, failuresObservedWhileFenced[first].Describe());
+			}
+		}
+
+		// The reason for a replay that stopped before executing a record: the first entry
+		// not yet applied is the one it stopped at, since the drain applies in order.
+		private ReplaySuspension RecordNotReapplied(Exception cause)
+		{
+			ArgumentNullException.ThrowIfNull(cause);
+
+			return new ReplaySuspension(ReplaySuspensionKind.RecordNotReapplied, this.EntryId + 1, string.Empty,
+				$"{cause.GetType().FullName}: {cause.Message}");
+		}
+
+		private static ReplaySuspension UnrecordedFailureOf(Misfire observed)
+		{
+			ArgumentNullException.ThrowIfNull(observed);
+
+			return new ReplaySuspension(ReplaySuspensionKind.UnrecordedFailure, observed.EntryId, string.Empty, observed.Describe());
+		}
+
+		// The one case in which a rehydration writes to the misfire plane. Rare, and
+		// worth spelling out in full.
+		//
+		// Live, a misfire is recorded in two steps that are not one durable step: the
+		// entry is written to the journal inside the exclusive section, the section is
+		// released, and only then is the verdict written to the plane (RaiseMisfire, and
+		// Record swallows a storage failure by design so that a fault of the plane never
+		// turns a domain failure into an infrastructure one). If the process dies between
+		// the two steps, or the plane's storage fails right then, the journal holds the
+		// attempted act and the plane holds nothing for it. On the next start of this
+		// primary, on the same domain version, the act fails on replay exactly as it did
+		// live, the plane cannot account for it, and the rule "not equal to the original,
+		// stop" would refuse to bring the actor up although no version changed.
+		//
+		// What makes the case recognizable is its position. The verdict is written the
+		// instant the exclusive section is released, so an act whose verdict never landed
+		// because the process died must be the LAST entry of the journal: had the primary
+		// gone on writing, the verdict had every chance to land. (Under concurrency a
+		// command that took the section the very same instant could have written one more
+		// entry before the verdict; that entry then makes the candidate look like a
+		// divergence and the replay stops, which is the safe side of the error.) A failure
+		// without a verdict anywhere else in the journal is what it always was: the domain
+		// changed version, and the replay stops.
+		//
+		// The repair writes what the live run tried to write and could not: the verdict
+		// the replay derived, which under a deterministic domain is the one the live run
+		// derived. It goes through RaiseMisfire and not straight to the store, so the
+		// observers -- and through them the channel that ships verdicts to a replica with a
+		// store of its own -- carry it exactly as they would have carried the original.
+		// Loudly logged: an operator reading the log must be able to tell this write from
+		// the silence a rehydration otherwise keeps.
+		//
+		// The blind spot, named: a genuine divergence located at the very last entry of
+		// the journal would be taken for this gap and given a verdict the live run never
+		// gave. A domain change that refuses a class of acts fails at the first of them,
+		// and the first is rarely the last entry; the case remains possible. Only a
+		// fenced replica is excluded from this path: it does not write, it awaits.
+		private void RepairHeadVerdictGap(Misfire derived)
+		{
+			ArgumentNullException.ThrowIfNull(derived);
+
+			string account = $"Rehydration repaired the misfire plane at EntryId {derived.EntryId}: the last act of the journal failed on replay and no verdict was held for it, which is the mark of a process that died between journaling the act and recording its verdict. The verdict derived on replay is recorded now: {derived.Describe()}";
+			Logger.Error(account, new LanguageException(account));
+			Console.WriteLine(account);
+			RaiseMisfire(derived);
+		}
+
+		// Latches the reason (the first one wins: a suspended replay is never resumed),
+		// records it loudly -- Logger for APM/alerting, Console for the operator watching
+		// the rollout -- and returns the exception the caller throws.
+		private LanguageException LatchReplaySuspension(ReplaySuspension suspension, Exception cause)
+		{
+			ArgumentNullException.ThrowIfNull(suspension);
+			ArgumentNullException.ThrowIfNull(cause);
+
+			if (replaySuspension == null) replaySuspension = suspension;
+			Logger.Error(suspension.Message, cause);
+			Console.WriteLine(suspension.Message);
+			return new LanguageException(suspension.Message);
+		}
+
 		private Parser parserForRecovering;
 		private BlockingCollection<EventData> eventsQueue;
+
+		// A runtime with no worker threads cannot JOIN a pipeline. The bodies handed to
+		// Task.Run never get a thread, and the join parks on Monitor.Wait, which such a
+		// runtime does not merely run slowly: it refuses it outright with
+		// PlatformNotSupportedException ("Cannot wait on monitors on this runtime").
+		// The wasm runtimes are that host — both the in-browser one and the standalone
+		// WASI one, whichever way threads are left out — so rehydration there cannot be
+		// a fan-out of stages joined at the end; it has to be a sequence. Configuring
+		// storage is the first thing an actor does, so the failure lands before any
+		// Perform: no actor ever starts, whatever the domain is.
+		// The two probes name the capability, not a preference: a threaded wasm build
+		// would also take the sequence, correctly if without the overlap. The flag lets
+		// a multi-threaded host exercise that same sequence (the tests do); nothing in
+		// the engine sets it.
+		internal static bool ForceSequentialRehydration;
+		private static bool RehydratesSequentially => ForceSequentialRehydration || HasNoWorkerThreads;
+
+		// The capability itself, named once for everything in the engine that has to ask
+		// it. Both wasm runtimes answer true and they are NOT interchangeable otherwise --
+		// one refuses a blocking wait outright where the other merely has nobody to wake
+		// it -- so what is shared here is the question, never the consequence.
+		internal static bool HasNoWorkerThreads =>
+			OperatingSystem.IsBrowser() || OperatingSystem.IsWasi();
+
 		private long EventSourcingStorage(Diary dairy)
 		{
 			// Defensive validation: a silent NRE originating here is very hard to
@@ -1016,19 +1501,42 @@ namespace Puppeteer.EventSourcing
 			if (symbolTable == null) throw new LanguageException("SymbolTable is null. The ActorHandler constructor populates 'symbolTable' inline; if you see this, the field was never assigned — instance is corrupt and cannot start.");
 
 			if (parserForRecovering == null) parserForRecovering = new Parser(libraries, symbolTable);
-			if (eventsQueue == null) eventsQueue = new BlockingCollection<EventData>(MAX_NORMAL_LOAD_POOL_SIZE);
+			// Collected before the drain so the entries that succeed can be checked
+			// against the record in memory (JudgeAgainstTheRecord).
+			HashSet<long> heldVerdictIds = CollectHeldVerdictIds();
+			// The one failure without a verdict that may yet be the crash gap rather than a
+			// divergence (see RepairHeadVerdictGap). Set by the execution stage, decided
+			// once the drain is over and the head of the journal is known.
+			Misfire headGapCandidate = null;
+			// The bound is what gives the producer its back-pressure, and it only works
+			// because a consumer drains concurrently. When the stages run in sequence
+			// there is no such consumer: the producer fills the queue and then parks on
+			// Add forever, which is the same stall by another route. So that path takes
+			// UNBOUNDED queues and holds the journal in memory while it drains.
+			bool sequential = RehydratesSequentially;
+			if (eventsQueue == null) eventsQueue = sequential
+				? new BlockingCollection<EventData>()
+				: new BlockingCollection<EventData>(MAX_NORMAL_LOAD_POOL_SIZE);
 
-			BlockingCollection<RehydrationUnit> preparedQueue = new BlockingCollection<RehydrationUnit>(MAX_NORMAL_LOAD_POOL_SIZE);
-			BlockingCollection<RehydrationUnit> parsedQueue = new BlockingCollection<RehydrationUnit>(MAX_NORMAL_LOAD_POOL_SIZE);
+			BlockingCollection<RehydrationUnit> preparedQueue = sequential
+				? new BlockingCollection<RehydrationUnit>()
+				: new BlockingCollection<RehydrationUnit>(MAX_NORMAL_LOAD_POOL_SIZE);
+			BlockingCollection<RehydrationUnit> parsedQueue = sequential
+				? new BlockingCollection<RehydrationUnit>()
+				: new BlockingCollection<RehydrationUnit>(MAX_NORMAL_LOAD_POOL_SIZE);
 
 			rwLock.EnterWriteLock();
 
 			long lastEntryId = 0;
+			bool deferringGlobalSignatures = false;
 
 			try
 			{
-				// The domain-facing replay signals (ItIsThePresent global + ExecutionContext)
-				// derive from this flag at its setter — see SymbolTable.RecoveringState.
+				StartDeferringGlobalSignatures();
+				deferringGlobalSignatures = true;
+
+				// The domain-facing replay signal (ItIsThePresent global)
+				// derives from this flag at its setter — see SymbolTable.RecoveringState.
 				symbolTable.RecoveringState = true;
 
 				currentTransition = ActorTransitions.Recovering;
@@ -1067,12 +1575,20 @@ namespace Puppeteer.EventSourcing
 				long methodCacheHitsBefore = LabInstrumentation.MethodCacheHits;
 				long methodCacheMissesBefore = LabInstrumentation.MethodCacheMisses;
 				long methodCacheUncacheableBefore = LabInstrumentation.MethodCacheUncacheable;
-				var parserTask = Task.Run(() =>
+				void ParserStage()
 				{
 					try
 					{
 						foreach (EventData retornableEventData in eventsQueue.GetConsumingEnumerable())
 						{
+							// Suspended downstream: nothing more is prepared, the records are only
+							// returned so the producer can finish.
+							if (replaySuspension != null)
+							{
+								retornableEventData.ReturnToEventDataPool();
+								continue;
+							}
+
 							long parserEntryId = retornableEventData.EntryId;
 							DateTime parserOccurredAt = retornableEventData.OccurredAt;
 							string parserScript = (retornableEventData is ScriptEventData sed) ? sed.Script : null;
@@ -1116,14 +1632,20 @@ namespace Puppeteer.EventSourcing
 						eventsQueue.CompleteAdding();
 						parsedQueue.CompleteAdding();
 					}
-				});
+				}
 
-				var resolverTask = Task.Run(() =>
+				void ResolverStage()
 				{
 					try
 					{
 						foreach (RehydrationUnit unit in parsedQueue.GetConsumingEnumerable())
 						{
+							if (replaySuspension != null)
+							{
+								ReturnProgram(unit.Program);
+								continue;
+							}
+
 							Program rentedProgram = unit.Program;
 							long resolverEntryId = unit.EntryId;
 							string resolverScript = rentedProgram.Script;
@@ -1156,7 +1678,11 @@ namespace Puppeteer.EventSourcing
 									// Replay, not admission: this text was already accepted when it ran live,
 								// so an enum binding that has since become ambiguous must resolve to
 								// what the text says rather than be refused (ReplayResolutionScope).
+								// The globals this resolution declares exist from THIS entry on: the
+								// execution stage is still applying earlier ones, and a binding it
+								// makes there must not see them (SymbolTable.AtReplayHorizon).
 								using (ReplayResolutionScope.Enter())
+								using (SymbolTable.DeclaringAheadOfExecution(resolverEntryId))
 									rentedProgram.SolveReferences(rentedProgram.Parameters, withStaticValidation: rentedProgram.HasEval);
 								else if (!rentedProgram.IsCompiledMode)
 									// A freshly-parsed ScriptEvent whose rendered text matches a cached
@@ -1187,9 +1713,9 @@ namespace Puppeteer.EventSourcing
 						parsedQueue.CompleteAdding();
 						preparedQueue.CompleteAdding();
 					}
-				});
+				}
 
-				var executionTask = Task.Run(() =>
+				void ExecutionStage()
 				{
 					try
 					{
@@ -1197,12 +1723,33 @@ namespace Puppeteer.EventSourcing
 						int fullProgressReached = 0;
 						foreach (RehydrationUnit unit in preparedQueue.GetConsumingEnumerable())
 						{
+							// Suspended earlier in this drain: nothing more is applied, the rented
+							// units are only returned so the upstream stages can finish.
+							if (replaySuspension != null)
+							{
+								ReturnProgram(unit.Program);
+								continue;
+							}
+
+							// An entry AFTER the candidate: the candidate was not the head of the
+							// journal, so the primary kept writing after it and its verdict had every
+							// chance to land. Not the crash gap; the divergence it always was.
+							if (headGapCandidate != null)
+							{
+								ReturnProgram(unit.Program);
+								throw LatchReplaySuspension(UnrecordedFailureOf(headGapCandidate), new LanguageException(UnrecordedFailureOf(headGapCandidate).Message));
+							}
+
 							Program rentedProgram = unit.Program;
 							long execEntryId = unit.EntryId;
 							string execScript = rentedProgram.Script;
 							bool executedOk = false;
 							try
 							{
+								// Bindings made while this entry runs (the lazy build of a compiled
+								// Action, an Eval) see only the globals of the entries up to it, not
+								// those the resolver stage already declared for later entries.
+								using IDisposable horizon = SymbolTable.AtReplayHorizon(execEntryId);
 								long execT0 = stageTiming ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
 								if (unit.IsSharedCachedAction)
 								{
@@ -1237,8 +1784,53 @@ namespace Puppeteer.EventSourcing
 								Logger.Error(
 									$"Rehydration execution failed. EntryId={execEntryId}, Cause={ex.GetType().FullName}: {ex.Message}, Script:\n{execScript}",
 									ex);
+
+								if (unit.IsSharedCachedAction)
+								{
+									// An ActorV2 Action: its journaled text is immutable, so what the
+									// failure means is decided against the record (JudgeAgainstTheRecord).
+									// A misfire the plane already holds reproduces and is skipped as
+									// before; a failure the record does not account for stops the
+									// replay here, as a noisy exception for the team rather than a
+									// subject that comes up holding a state the live one never had --
+									// unless this is a fenced replica, whose verdict may still be on
+									// its way and is awaited. Without the plane there is no oracle and
+									// the primary keeps its permissive replay.
+									ReplayJudgement judgement = JudgeAgainstTheRecord(execEntryId, unit.OccurredAt, ex, rentedProgram.GetCommandErrorLine(),
+										strictWithoutOracle: false, heldVerdictIds, out ReplaySuspension suspension, out Misfire observed);
+									if (judgement == ReplayJudgement.Contradiction)
+									{
+										// A failure without a verdict is not judged yet: if nothing follows
+										// it in the journal it may be the crash gap (RepairHeadVerdictGap),
+										// and only the end of the drain can tell. Every other contradiction
+										// is final here.
+										if (suspension.Kind == ReplaySuspensionKind.UnrecordedFailure && !fenced)
+										{
+											headGapCandidate = observed;
+										}
+										else
+										{
+											ReturnProgram(rentedProgram);
+											throw LatchReplaySuspension(suspension, ex);
+										}
+									}
+								}
+								// Reproduced (or, legacy Script and plane off, unclassifiable): skipped, as
+								// the live run skipped it. Nothing is written. Rehydration re-does what
+								// was done and states nothing about it: the plane holds only what the
+								// live run observed, and a replay is always judged against that, never
+								// against a verdict it wrote itself.
 							}
 							ReturnProgram(rentedProgram);
+							if (fenced && !unit.IsSharedCachedAction) NoteLegacyEntryWhileFenced(execEntryId);
+
+							// The other contradiction: an act the record says misfired now succeeds.
+							if (executedOk && unit.IsSharedCachedAction
+								&& JudgeAgainstTheRecord(execEntryId, unit.OccurredAt, null, string.Empty,
+									strictWithoutOracle: false, heldVerdictIds, out ReplaySuspension repaired, out _) == ReplayJudgement.Contradiction)
+							{
+								throw LatchReplaySuspension(repaired, new LanguageException(repaired.Message));
+							}
 
 							if (executedOk)
 							{
@@ -1264,40 +1856,99 @@ namespace Puppeteer.EventSourcing
 					{
 						preparedQueue.CompleteAdding();
 					}
-				});
-
-				Exception producerException = null;
-				try
-				{
-					lastEntryId = dairy.RehydrateFromEvent(this.EntryId);
-				}
-				catch (Exception ex)
-				{
-					producerException = ex;
-				}
-				finally
-				{
-					eventsQueue.CompleteAdding();
 				}
 
-				try
+				if (sequential)
 				{
-					Task.WaitAll(parserTask, resolverTask, executionTask);
-				}
-				catch (AggregateException agg)
-				{
-					var inner = agg.Flatten().InnerExceptions;
-					if (producerException != null)
+					// Fill the event queue, then drain each stage inline, in order. Every
+					// stage completes its input queue before the next one starts, so each
+					// GetConsumingEnumerable drains what is already there and ends without
+					// ever blocking — no worker task, no join, nothing to wait on.
+					//
+					// What this gives up is the OVERLAP of the three stages, which was a
+					// throughput optimisation and never an ordering one: a single execution
+					// consumer applied the journal in order before, and applies it in the same
+					// order here. The permissive per-record error handling inside each stage is
+					// untouched, and a structural throw propagates out of the stage that raised
+					// it, as a faulted Task did.
+					Exception producerException = null;
+					try
 					{
-						var combined = new List<Exception> { producerException };
-						combined.AddRange(inner);
-						throw new AggregateException(combined);
+						lastEntryId = dairy.RehydrateFromEvent(this.EntryId);
 					}
-					if (inner.Count == 1) throw inner[0];
-					throw;
+					catch (Exception ex)
+					{
+						producerException = ex;
+					}
+					finally
+					{
+						eventsQueue.CompleteAdding();
+					}
+
+					ParserStage();
+					ResolverStage();
+					ExecutionStage();
+
+					if (producerException != null) throw producerException;
+				}
+				else
+				{
+					var parserTask = Task.Run(ParserStage);
+					var resolverTask = Task.Run(ResolverStage);
+					var executionTask = Task.Run(ExecutionStage);
+
+					Exception producerException = null;
+					try
+					{
+						lastEntryId = dairy.RehydrateFromEvent(this.EntryId);
+					}
+					catch (Exception ex)
+					{
+						producerException = ex;
+					}
+					finally
+					{
+						eventsQueue.CompleteAdding();
+					}
+
+					try
+					{
+						Task.WaitAll(parserTask, resolverTask, executionTask);
+					}
+					catch (AggregateException agg)
+					{
+						// A suspended replay is the root cause of whatever else faulted while the
+						// stages drained (a producer parked on a completed queue, for one): the
+						// reason is what the caller must see.
+						if (replaySuspension != null) throw new LanguageException(replaySuspension.Message);
+
+						var inner = agg.Flatten().InnerExceptions;
+						if (producerException != null)
+						{
+							var combined = new List<Exception> { producerException };
+							combined.AddRange(inner);
+							throw new AggregateException(combined);
+						}
+						if (inner.Count == 1) throw inner[0];
+						throw;
+					}
+
+					if (producerException != null) throw producerException;
 				}
 
-				if (producerException != null) throw producerException;
+				deferringGlobalSignatures = false;
+				FinishDeferringGlobalSignatures(freeze: true);
+
+				// The drain is over and the head of the journal is known: a failure without a
+				// verdict that nothing followed is the crash gap, and is repaired; one that
+				// something followed (an elided entry counts: it was written) is a divergence.
+				if (headGapCandidate != null)
+				{
+					if (headGapCandidate.EntryId != lastEntryId)
+						throw LatchReplaySuspension(UnrecordedFailureOf(headGapCandidate), new LanguageException(UnrecordedFailureOf(headGapCandidate).Message));
+
+					RepairHeadVerdictGap(headGapCandidate);
+				}
 
 				// Per-stage time breakdown of THIS rehydration. The pipeline runs the 3
 				// stages concurrently, so wall-clock ~= max(stage) + fill/drain: the stage
@@ -1328,6 +1979,7 @@ namespace Puppeteer.EventSourcing
 			}
 			finally
 			{
+				if (deferringGlobalSignatures) FinishDeferringGlobalSignatures(freeze: false);
 
 				rwLock.ExitWriteLock();
 			}
@@ -1377,9 +2029,41 @@ namespace Puppeteer.EventSourcing
 					Puppeteer.EventSourcing.DB.FileSystem.EncryptionMode.None, null)
 				: (dairy.Storage.WireCompression, dairy.Storage.WireEncryption, dairy.Storage.WireEncryptionKey);
 
+		// The actor's shutdown, in two steps and in this order: the cued reactions are
+		// asked to stop (an observation that has no loop of its own is closed right here,
+		// checkpoint included), then the Diary this handler owns is released. For the
+		// FileSystem backend the release seals the active journal file and closes the
+		// writer's handle before this call returns, so nothing is left for a finalizer
+		// to write later and the journal folder can be removed at once. The Diary is
+		// created here and referenced only from here, which is what makes releasing it
+		// this handler's call; components that merely borrow its storage (reactions,
+		// followers, replication) read through it and hold nothing to release.
+		//
+		// Reads over the released storage stay valid (introspection after the exit); a
+		// further record is refused. Idempotent: a second exit finds nothing to do.
 		internal void GracefulExit()
 		{
 			reactions.GracefulShutdown();
+			ReleaseDiary();
+		}
+
+		// Taken under the actor's write lock so that an act in flight commits before the
+		// journal closes. A caller that already holds it (an exit requested from inside
+		// an act) releases directly: ReaderWriterLockSlim does not allow re-entry.
+		private void ReleaseDiary()
+		{
+			if (dairy == null) return;
+
+			bool acquireLock = !rwLock.IsWriteLockHeld && !rwLock.IsReadLockHeld;
+			if (acquireLock) rwLock.EnterWriteLock();
+			try
+			{
+				dairy.Dispose();
+			}
+			finally
+			{
+				if (acquireLock) rwLock.ExitWriteLock();
+			}
 		}
 
 		internal void AddRecordWrittenCallback(Action<long, byte[]> callback)
@@ -1400,12 +2084,23 @@ namespace Puppeteer.EventSourcing
 		internal void WriteRawRecord(byte[] record, long entryId)
 		{
 			if (dairy == null) throw new LanguageException("Diary is not initialized. Call EventSourcingStorage first.");
-			dairy.WriteRawRecord(record, entryId);
+			ThrowIfStopped();
+			try
+			{
+				dairy.WriteRawRecord(record, entryId);
+			}
+			catch (Exception writeFailure)
+			{
+				// A replicated record is written before it is applied, so the memory is not
+				// ahead here; the journal's tail is, however, whatever the failure left, and
+				// this instance appends nothing more to it.
+				throw StopServing(writeFailure, entryId);
+			}
 
 			// Keep the actor's high-water mark in sync with the journal.
 			// ApplyReplicatedEvent advances EntryId for Script and Action
 			// records (line 659), but the Define branch in
-			// StageHook.ApplyReplicatedEvent short-circuits after the
+			// StageManagerHook.ApplyReplicatedEvent short-circuits after the
 			// AddKnownActionFromDefine dispatch — it never reaches the
 			// max-update inside ActorHandler.ApplyReplicatedEvent. Without
 			// this bump the cast's CurrentEntryId would freeze at the Define
@@ -1418,19 +2113,62 @@ namespace Puppeteer.EventSourcing
 			this.EntryId = Int64.Max(entryId, this.EntryId);
 		}
 
+		// A replica applies a replicated record the way rehydration replays the same record
+		// from its own journal, because that is what the record is: an act already journaled
+		// by the Director, and already written to this replica's journal before it is applied.
+		// An act whose domain code failed on the Director is journaled whole, so it fails here
+		// the same way; rehydration logs and skips it, and so does the replica. A record that
+		// cannot even be prepared here (a body that no longer resolves) is logged and skipped
+		// too: rehydration skips it the same way, and refusing it would only stop this replica
+		// at a record that its own journal already holds and its next restart replays
+		// permissively. Either way the record still counts as applied: the replica's head
+		// advances past it and the records after it keep flowing. Only a stopped actor ends
+		// the apply, since it serves nothing at all.
+		//
+		// The replay signal is cleared whatever the outcome: a failure that left it raised
+		// would make every later live act of this actor, once promoted, look like a replay.
 		internal void ApplyReplicatedEvent(EventData eventData)
 		{
 			if (eventData == null) throw new ArgumentNullException(nameof(eventData));
 
-			rwLock.EnterWriteLock();
+			EnterWriteLockToServe();
 			try
 			{
 				// A replicated entry is a replay of something already journaled elsewhere;
 				// the domain-facing replay signals derive from this flag at its setter
 				// (see SymbolTable.RecoveringState).
 				symbolTable.RecoveringState = true;
+				try
+				{
+					ReplayReplicatedEvent(eventData);
+				}
+				catch (Exception preparationFailure)
+				{
+					Logger.Error(
+						$"Replication apply skipped a record that could not be prepared. EntryId={eventData.EntryId}, Cause={preparationFailure.GetType().FullName}: {preparationFailure.Message}",
+						preparationFailure);
+				}
+				finally
+				{
+					symbolTable.RecoveringState = false;
+				}
 
-				Parser parser = ParsersPool.Rent();
+				this.EntryId = Int64.Max(eventData.EntryId, this.EntryId);
+			}
+			finally
+			{
+				rwLock.ExitWriteLock();
+			}
+		}
+
+		private void ReplayReplicatedEvent(EventData eventData)
+		{
+			ArgumentNullException.ThrowIfNull(eventData);
+
+			Parser parser = ParsersPool.Rent();
+			Parameters scriptParameters = null;
+			try
+			{
 				Program program;
 
 				switch (eventData)
@@ -1442,7 +2180,8 @@ namespace Puppeteer.EventSourcing
 						// Honor the actor's real execution policy (see GenerateAndRentProgram):
 						// an AlwaysCompiled actor must run the replayed script compiled.
 						program.AdjustCompilationMode(useInterpretedMode: true, this.CompiledModePolicy);
-						program.Parameters = ParametersPool.Rent();
+						scriptParameters = ParametersPool.Rent();
+						program.Parameters = scriptParameters;
 						program.SolveParameters(program.Parameters);
 						break;
 
@@ -1456,7 +2195,6 @@ namespace Puppeteer.EventSourcing
 						// return covers the otherwise-unreachable orphan path.
 						if (!actionCommands.TryGetValue(actionEvent.ActionId, out CommandCacheEntry cacheEntry))
 						{
-							ParsersPool.Return(parser);
 							return;
 						}
 						program = cacheEntry.Program;
@@ -1483,7 +2221,20 @@ namespace Puppeteer.EventSourcing
 					// matching comment in the EventSourcingStorage resolver stage.
 					program.SolveParameters(program.Parameters);
 
-				Perform(program, program.Parameters);
+				try
+				{
+					Perform(program, program.Parameters);
+				}
+				catch (Exception actFailure)
+				{
+					// The act failed as it failed on the Director, which journaled it whole:
+					// its partial effects stand, as they stand there (Perform already took
+					// back what the act said).
+					Logger.Error(
+						$"Replication apply skipped a failed act, as rehydration does. EntryId={eventData.EntryId}, Cause={actFailure.GetType().FullName}: {actFailure.Message}",
+						actFailure);
+					return;
+				}
 
 				// B.1c: free the resolved AST of compiled cached Actions during
 				// replay so post-restart memory is lean. ActionEventData only —
@@ -1493,19 +2244,11 @@ namespace Puppeteer.EventSourcing
 				// so leave them untouched.
 				if (eventData is ActionEventData)
 					program.ReleaseStatements(this.DatabaseType);
-
-				if (eventData is ScriptEventData)
-					ParametersPool.Return(program.Parameters);
-
-				ParsersPool.Return(parser);
-
-				this.EntryId = Int64.Max(eventData.EntryId, this.EntryId);
-
-				symbolTable.RecoveringState = false;
 			}
 			finally
 			{
-				rwLock.ExitWriteLock();
+				if (scriptParameters != null) ParametersPool.Return(scriptParameters);
+				ParsersPool.Return(parser);
 			}
 		}
 
@@ -1610,7 +2353,7 @@ namespace Puppeteer.EventSourcing
 
 					Program program = parserForRecovering.Rehydrate();
 
-					// Symmetry with PrepareCommandProgram (ActorHandler.cs:1209): the
+					// Symmetry with PrepareCommand: the
 					// live path always calls SetContextInfo() after parsing so that
 					// each Statement has its Program backref. We replicate it here after
 					// Rehydrate() so the rehydrated program is structurally
@@ -1620,7 +2363,7 @@ namespace Puppeteer.EventSourcing
 					program.SetContextInfo();
 
 					// Honor the actor's real execution policy, exactly as the live script path
-					// does (PrepareCommandProgram: AdjustCompilationMode(useInterpretedMode: true,
+					// does (PrepareCommand: AdjustCompilationMode(useInterpretedMode: true,
 					// this.CompiledModePolicy)). Rehydrate() leaves the program interpreted
 					// (IsCompiledMode = false); without this an AlwaysCompiled actor would run the
 					// replayed script via Perform -> ExecuteExpression while its Ids report
@@ -1750,6 +2493,9 @@ namespace Puppeteer.EventSourcing
 			}
 			symbolTable.RecoveringState = false;
 
+			// Attention mechanism: same post-replay reconciliation as the primary path.
+			RearmPendingAppointments();
+
 			if (this.OnAfterRecovering != null) this.OnAfterRecovering(dbType, connection, this.Name, this.EntryId);
 		}
 
@@ -1757,6 +2503,97 @@ namespace Puppeteer.EventSourcing
 		private readonly ReaderWriterLockSlim rwLock = new ReaderWriterLockSlim();
 		private readonly SemaphoreSlim _block = new SemaphoreSlim(1, 1);
 		private static string runningScript = "";
+
+		// Fail-stop. A journal write that fails while the process lives leaves the memory
+		// ahead of the journal: the act already ran, and the journal may not hold it. From
+		// then on this instance serves nothing, so nobody observes a state the journal
+		// cannot rebuild, nothing is admitted because of it, and nothing it would cause is
+		// recorded on top of it. The answer is the one a crash at that instant gives: the
+		// in-memory instance is dead, the journal is what remains, and the actor comes back
+		// by being rebuilt from it (the host exits this instance and opens a new one on the
+		// same storage, the recovery path a restart already uses).
+		//
+		// Set once, by the act whose write failed, while it still holds the write lock, and
+		// never cleared on this instance. Every serving entry checks it AFTER taking its
+		// lock (EnterWriteLockToServe / EnterReadLockToServe): a request that queued behind
+		// the failing act wakes up after the fault is set and is refused without reading or
+		// touching the state that act left.
+		private volatile Exception journalFailure;
+		private long failedWriteEntryId;
+
+		internal bool IsStopped => journalFailure != null;
+
+		// Test/introspection: requests parked on the actor's lock right now. A test waits on
+		// it to know that a request is queued behind an act in flight.
+		internal int RequestsWaitingOnTheLock => rwLock.WaitingReadCount + rwLock.WaitingWriteCount;
+
+		internal ActorStoppedException StoppedRefusal()
+		{
+			Exception failure = journalFailure;
+			if (failure == null) throw new LanguageException($"Actor '{Name}' is serving; there is no stop to report.");
+
+			return new ActorStoppedException(Name, isTheFailedWrite: false,
+				$"Actor '{Name}' stopped serving: the journal write of EntryId={failedWriteEntryId} failed after the act ran in memory, " +
+				"so its memory may be ahead of its journal. It refuses every command and query until it is rebuilt from its journal: " +
+				"exit this instance and open a new actor on the same storage.",
+				failure);
+		}
+
+		private void ThrowIfStopped()
+		{
+			if (journalFailure != null) throw StoppedRefusal();
+		}
+
+		private void EnterWriteLockToServe()
+		{
+			rwLock.EnterWriteLock();
+			if (journalFailure == null) return;
+
+			rwLock.ExitWriteLock();
+			throw StoppedRefusal();
+		}
+
+		private void EnterReadLockToServe()
+		{
+			rwLock.EnterReadLock();
+			if (journalFailure == null) return;
+
+			rwLock.ExitReadLock();
+			throw StoppedRefusal();
+		}
+
+		// Called by the writer whose journal write failed, with the write lock held (the
+		// replicated-record path, whose memory is not ahead, holds none). Everything the act
+		// queued for after its commit is dropped -- the tells it would hand over, the
+		// commitments it would arm -- since that commit never happened, and the journal is
+		// let go of the way a crash leaves it, so that nothing of this instance reaches it
+		// again. Returns what the failing caller receives.
+		private ActorStoppedException StopServing(Exception failure, long entryId)
+		{
+			ArgumentNullException.ThrowIfNull(failure);
+
+			if (journalFailure == null)
+			{
+				failedWriteEntryId = entryId;
+				journalFailure = failure;
+			}
+
+			symbolTable.DiscardPendingTells();
+			symbolTable.DiscardPendingArmings();
+			dairy?.Abandon();
+
+			PuppeteerDiagnostics.ActorStops.Add(1, PuppeteerDiagnostics.ActorTag(Name));
+			PuppeteerDiagnostics.ReportToOperator(Logger, "ACTOR STOPPED",
+				$"Actor '{Name}' stopped serving: the journal write of EntryId={entryId} failed ({failure.Message}). " +
+				"It refuses every request until it is rebuilt from its journal.",
+				failure);
+
+			return new ActorStoppedException(Name, isTheFailedWrite: true,
+				$"Actor '{Name}' stopped serving: the journal write of this act (EntryId={entryId}) failed after it ran in memory. " +
+				"Whether the act is recorded is the journal's to tell: rebuild the actor from its journal (exit this instance and " +
+				"open a new actor on the same storage) and ask it.",
+				failure);
+		}
 
 		// Re-entrancy contract of the actor's lock, stated instead of leaked. A command
 		// owns the write lock for its WHOLE body (PerformCmd / PerformCmdAsync /
@@ -1770,8 +2607,8 @@ namespace Puppeteer.EventSourcing
 		// throw at all, it would deadlock.
 		//
 		// Re-entrancy stays forbidden BY DESIGN, and not merely for lack of a recursive
-		// lock: the nested entry would clobber the _reusableCommandPrepared instance the
-		// command in flight is executing from (one per handler), and its journal entry
+		// lock: the nested entry could rebind the cached Program the command in flight is
+		// executing (one per Action, shared by its invocations), and its journal entry
 		// would land inside the commit scope of the outer one. So the nested call is
 		// rejected here with a typed error that names the supported shapes.
 		//
@@ -1882,6 +2719,86 @@ namespace Puppeteer.EventSourcing
 			return ++EntryId;
 		}
 
+		// === Misfire plane ===
+		//
+		// A verb that passes its precondition, is enacted, and then fails is journaled
+		// WHOLE and WITHOUT an error tag: the journal is a faithful record of attempted
+		// verbs, not a channel for error metadata. The verdict on that attempt travels
+		// here instead, keyed by the EntryId the attempt occupies, so a reader can join
+		// the two without either one contaminating the other.
+		//
+		// Subscribers receive the verdict AFTER the exclusive section has been released
+		// (their work is not charged to the actor's single-writer critical path) and
+		// BEFORE the original exception reaches the caller, which is still the party
+		// responsible for answering the failed request.
+		internal event Action<Misfire> MisfireObserved;
+
+		// True when the failed call actually reserved an entry, i.e. when the failure
+		// happened at or after `Perform` and therefore left an attempted verb in the
+		// journal to speak about.
+		//
+		// The test is the entry id counter, read against a value taken INSIDE the same
+		// exclusive section: the enact reserves its id before executing, so a counter
+		// that advanced means the verb was pronounced. A counter that did not advance
+		// means the call died while preparing -- it never became an act, it left no
+		// entry, and there is no id to key a verdict to. Reading the counter after the
+		// lock is released would be a different question with a plausible-looking
+		// answer: another command may have advanced it, and the verdict would be
+		// attributed to an innocent entry.
+		//
+		// Covers two failures that share this shape: the verb misfired while executing,
+		// and the verb executed but failed while being journaled. The latter is the
+		// executed-not-persisted window; it is reported here too because a reader asking
+		// "what happened at this id" deserves an answer in both cases.
+		private bool TryCaptureMisfire(long entryIdBeforeEnact, DateTime occurredAt,
+			Exception enactException, Program program, out Misfire misfire)
+		{
+			// A misfire is a failed act that the journal RECORDS. An act whose journal write
+			// failed is not one: the actor stopped serving, and the journal is what says
+			// whether the act exists at all.
+			if (enactException == null || program == null || this.EntryId <= entryIdBeforeEnact
+				|| enactException is ActorStoppedException)
+			{
+				misfire = null;
+				return false;
+			}
+
+			misfire = Misfire.From(this.Name, this.EntryId, occurredAt, enactException, program.GetCommandErrorLine());
+			return true;
+		}
+
+		// The live path: the verdict is also left on the failure it describes, so the
+		// invocation that rethrows it can tell the host which entry the failed act occupies.
+		private void RaiseMisfire(Misfire misfire, Exception failure)
+		{
+			ArgumentNullException.ThrowIfNull(failure);
+
+			if (misfire != null) MisfireTrail.Attach(failure, misfire);
+			RaiseMisfire(misfire);
+		}
+
+		// Dispatches a captured verdict. Never called while holding the write lock.
+		// An observer that throws must not turn a domain failure into an engine
+		// failure, nor mask the original exception on its way to the caller.
+		private void RaiseMisfire(Misfire misfire)
+		{
+			if (misfire == null) return;
+
+			Action<Misfire> observers = MisfireObserved;
+			if (observers == null) return;
+
+			try
+			{
+				observers(misfire);
+			}
+			catch (Exception observerException)
+			{
+				Logger.Error(
+					$"A misfire observer threw while handling EntryId={misfire.EntryId}. The engine continues and the original failure still reaches the caller.",
+					observerException);
+			}
+		}
+
 		private int _currentActionId = 0;
 		private int TakeAndIncrementActionId()
 		{
@@ -1890,9 +2807,9 @@ namespace Puppeteer.EventSourcing
 
 
 		// Playbill final refactor: V1 entry path. The (ip, user) signature survives for compat
-		// with StageHook.PerformCmd(script) but the values are ignored — ip/user no longer
+		// with StageManagerHook.PerformCmd(script) but the values are ignored — ip/user no longer
 		// travel as script parameters. The Now injection (V1 backward compat) is done by
-		// the PerformCmd(script, parameters, now) overload after PrepareCommandProgram so as not to
+		// the PerformCmd(script, parameters, now) overload after PrepareCommand so as not to
 		// alter the IsScript/IsNewAction decision.
 		internal string PerformCmd(string script, string ip, string user)
 		{
@@ -1954,14 +2871,14 @@ namespace Puppeteer.EventSourcing
 			// its @parameter Ids bind on the interpreted replay path.
 			program.AdjustCompilationMode(useInterpretedMode: false, this.CompiledModePolicy);
 			program.Parameters = new Parameters(parameters);
-			// Resolve references once for an interpreted cached Action so idParameters is
-			// populated for the per-invocation SolveParameters at the replay sites.
+			// An interpreted cached Action resolves its references on its first use, in
+			// journal order (see AddKnownActionFromDefine).
 			if (!program.IsCompiledMode)
-				program.SolveReferences(program.Parameters, withStaticValidation: false);
+				program.ResolveReferencesOnFirstUse();
 			// A2: same frozen signature as the Define-replay path (AddKnownActionFromDefine).
 			// An Action materialized through this route must not leave an observing Reaction
 			// without the authoritative types of the globals its body references.
-			_ = actionCommands.Add(actionId, actionScript, program, FreezeGlobalSignature(actionScript, program.Parameters));
+			_ = actionCommands.Add(actionId, actionScript, program, program.Parameters, program.Parameters.ParametersAsString(), FreezeGlobalSignature(actionScript, program.Parameters));
 		}
 
 		// Phase 4 of the Action refactor (project_puppeteer_action_refactor_plan.md):
@@ -2015,7 +2932,7 @@ namespace Puppeteer.EventSourcing
 
 			bodyProgram.SetContextInfo();
 			// Honor the actor's real execution policy. The live cache-miss path builds
-			// the same Action with this.CompiledModePolicy (PrepareCommandProgram),
+			// the same Action with this.CompiledModePolicy (PrepareCommand),
 			// so an AlwaysInterpreted actor must materialize this replayed Action
 			// interpreted as well. Hardcoding Automatic left the cached Action COMPILED
 			// while Perform ran it via Execute() (the interpreted walker never calls
@@ -2058,30 +2975,96 @@ namespace Puppeteer.EventSourcing
 			// resolved idParameters (SolveParameters -> Id.DeclareAsLocalParameter, gated
 			// on !IsCompiledMode). Resolve the references once here — the replay analog of
 			// the live cache-miss SolveReferences — so idParameters is populated for the
-			// per-invocation SolveParameters at the replay sites. Compiled Actions resolve
-			// lazily inside ExecuteExpression on first Perform and need nothing here.
-			// This runs single-threaded on the journal-reader thread (Define is processed
-			// inline, before any invocation of this Action is dispatched), so it does not
-			// race the rehydration pipeline stages.
+			// per-invocation SolveParameters at the replay sites. Its references are
+			// resolved on its first use, not here: the Define is read on the journal-reader
+			// thread while the entries before it may still be queued in the replay
+			// pipeline, so a global those entries create does not exist yet and the body
+			// bound it as a fresh, empty symbol. Resolved on first use, it binds in journal
+			// order on the execution stage, as a compiled Action already does inside
+			// ExecuteExpression.
 			if (!bodyProgram.IsCompiledMode && bodyProgram.Parameters != null)
-				bodyProgram.SolveReferences(bodyProgram.Parameters, withStaticValidation: false);
-
-			// A2 (reactions ref-resolution): freeze the Action's resolved global
-			// signature now, while the actor's globals are in scope under the write
-			// lock and Define entries are processed in entry-id order AFTER the setup
-			// that created those globals. A Reaction observing this Action reuses the
-			// frozen { globalName -> ForcedType } map to seed its own symbol table, so
-			// its reference resolution no longer depends on which events it replayed.
-			IReadOnlyDictionary<string, Type> globalSignature = FreezeGlobalSignature(bodyText, bodyProgram.Parameters);
+				bodyProgram.ResolveReferencesOnFirstUse();
 
 			// Key by the DatabaseType-consistent canonical render so the live command path
-			// (PrepareCommandProgram / PerformCmdAsync, which key by the same render)
+			// (PrepareCommand, which keys by the same render)
 			// resolves this rehydrated Action on the first re-issue instead of journaling a
 			// duplicate Define. The render is a parse -> render fixed point, so the key
 			// computed here equals the one the live path computes for the same body. The
 			// cache key uses this actor's DatabaseType so both paths agree regardless of
 			// backend.
-			_ = actionCommands.Add(actionId, bodyProgram.ConvertToString(this.DatabaseType), bodyProgram, globalSignature);
+			string cacheKey = bodyProgram.ConvertToString(this.DatabaseType);
+
+			// A2 (reactions ref-resolution): a Reaction observing this Action reuses its
+			// frozen { globalName -> ForcedType } map to seed its own symbol table, so its
+			// reference resolution no longer depends on which events it replayed. During a
+			// replay drain the Define is read while the entries before it are still being
+			// applied, on a thread other than the stages that apply them: resolving the
+			// probe here would declare the body's globals in the actor's symbol table
+			// concurrently with those stages and freeze types that do not exist yet. The
+			// freeze waits for the end of the drain (FinishDeferringGlobalSignatures).
+			lock (deferredGlobalSignaturesGate)
+			{
+				if (deferredGlobalSignatures != null)
+				{
+					CommandCacheEntry deferredEntry = actionCommands.Add(actionId, cacheKey, bodyProgram, bodyProgram.Parameters, bodyProgram.Parameters.ParametersAsString());
+					deferredGlobalSignatures.Add(new DeferredGlobalSignature(deferredEntry, bodyText, new Parameters(parametersDeclarationText)));
+					return;
+				}
+			}
+
+			IReadOnlyDictionary<string, Type> globalSignature = FreezeGlobalSignature(bodyText, bodyProgram.Parameters);
+			_ = actionCommands.Add(actionId, cacheKey, bodyProgram, bodyProgram.Parameters, bodyProgram.Parameters.ParametersAsString(), globalSignature);
+		}
+
+		// Actions materialized from a Define entry while a replay drain runs, whose global
+		// signature is frozen once the drain is over. Non-null only while a drain runs.
+		private readonly object deferredGlobalSignaturesGate = new object();
+		private List<DeferredGlobalSignature> deferredGlobalSignatures;
+		private int globalSignatureDeferralDepth;
+
+		private readonly struct DeferredGlobalSignature
+		{
+			internal readonly CommandCacheEntry Entry;
+			internal readonly string BodyText;
+			internal readonly Parameters ShapeParameters;
+
+			internal DeferredGlobalSignature(CommandCacheEntry entry, string bodyText, Parameters shapeParameters)
+			{
+				Entry = entry;
+				BodyText = bodyText;
+				ShapeParameters = shapeParameters;
+			}
+		}
+
+		// Called by the thread that holds the write lock before a replay drain starts its
+		// journal reader.
+		private void StartDeferringGlobalSignatures()
+		{
+			lock (deferredGlobalSignaturesGate)
+			{
+				if (globalSignatureDeferralDepth++ == 0) deferredGlobalSignatures = new List<DeferredGlobalSignature>();
+			}
+		}
+
+		// Called by the thread that holds the write lock once the journal reader and every
+		// replay stage have finished, so the probes resolve single-threaded against the state
+		// the drain reconstructed. A drain that failed stops deferring without freezing.
+		private void FinishDeferringGlobalSignatures(bool freeze)
+		{
+			List<DeferredGlobalSignature> pending;
+			lock (deferredGlobalSignaturesGate)
+			{
+				if (globalSignatureDeferralDepth == 0) return;
+				if (--globalSignatureDeferralDepth > 0) return;
+				pending = deferredGlobalSignatures;
+				deferredGlobalSignatures = null;
+			}
+
+			if (!freeze) return;
+			foreach (DeferredGlobalSignature deferred in pending)
+			{
+				deferred.Entry.FreezeDeferredGlobalSignature(FreezeGlobalSignature(deferred.BodyText, deferred.ShapeParameters));
+			}
 		}
 
 		// A2 (reactions ref-resolution): resolve a throwaway copy of the Action body
@@ -2090,7 +3073,9 @@ namespace Puppeteer.EventSourcing
 		// Action's own resolution state is never disturbed — compiled Actions resolve
 		// lazily inside ExecuteExpression on first Perform, and resolving the cached
 		// instance here would race that lazy pass. Runs single-threaded under the write
-		// lock (the caller processes Define entries inline on the journal-reader thread).
+		// lock: on the live path at admission, and for a replay drain once the drain is
+		// over (FinishDeferringGlobalSignatures), never on the journal-reader thread while
+		// the replay stages are still applying entries.
 		//
 		// The probe adopts the actor's compilation policy so its DeclareAsGlobalVariable
 		// behaves like the real Action: a compiled probe only BINDS to globals that
@@ -2150,29 +3135,24 @@ namespace Puppeteer.EventSourcing
 		}
 
 
+		// What one command needs to run. Each call owns its own: the preparation happens
+		// before the write lock, while calls run in parallel, so it cannot live on the actor.
 		private class CommandPrepared
 		{
+			internal string Script;
 			internal Program Program;
 			internal CommandCacheEntry CacheEntry;
 			internal JournalEntry Entry;
 			internal string FormatedScriptForDairy;
 			internal bool NeedsToSolveParameters;
 			internal bool NeedsToSolveReferences;
-
-			internal void Reset()
-			{
-				Program = null;
-				CacheEntry = null;
-				Entry = JournalEntry.Unknown;
-				FormatedScriptForDairy = null;
-				NeedsToSolveParameters = false;
-				NeedsToSolveReferences = false;
-			}
+			// A new Action is registered under this key when it is admitted.
+			internal string IdentityKey;
+			// The endpoint text differs from the identity key, so admission aliases it.
+			internal bool AliasesScript;
+			// Issued through the Action interface (ActorV2): an Action even without user parameters.
+			internal bool IsActionInterface;
 		}
-
-		// Reusable instance for sync PerformCmd: it is safe because PerformCmd runs under the write lock (a single thread at a time).
-		// Does not apply to PerformCmdAsync, which has its own local variables.
-		private readonly CommandPrepared _reusableCommandPrepared = new CommandPrepared();
 
 		// Compilation and cache model for Commands (PerformCmd):
 		//
@@ -2182,87 +3162,168 @@ namespace Puppeteer.EventSourcing
 		// (SolveParameters) with the new values instance.
 		//
 		// Cache: actionCommands (by script string).
-		// - Without user parameters: interpreted mode, NOT cached, persisted as a Script in the journal.
-		// - With user parameters: compiled mode, IS cached with an ActionId, persisted as an Action in the journal.
+		// - Script interface (ActorV1) without user parameters: interpreted mode, NOT cached, persisted as a Script in the journal.
+		// - Script interface with user parameters, or Action interface (ActorV2) with or without them:
+		//   compiled mode, IS cached with an ActionId, persisted as an Action in the journal.
 		//
-		// PerformCmd is sequential (write lock), so the same cached Program can be reused
-		// without concurrency risk. This differs from PerformQry/PerformChk/PerformEmit, which use a read lock
+		// The write lock admits one command at a time and blocks every endpoint of the actor, so
+		// preparation is split in two halves around it:
+		// - PrepareCommand runs BEFORE the lock, in parallel with other calls. It finds the
+		//   command's Action in the cache or, on a miss, parses and renders a Program of its
+		//   own. It writes nothing shared.
+		// - AdmitCommand runs UNDER the lock and decides only what depends on the journal
+		//   order: whether the body is a new Action, whose Define must precede every
+		//   invocation of it, and which ActionId it takes.
+		// Execution then reuses the cached Program, which is safe because commands run one at
+		// a time. This differs from PerformQry/PerformChk/PerformEmit, which use a read lock
 		// and can run in parallel (see documentation in those methods).
-		private void PrepareCommandProgram(string script, Parameters parameters, CommandPrepared commandPrepared)
+		private CommandPrepared PrepareCommand(string script, Parameters parameters, bool isActionInterface)
 		{
 			if (script.Length > Lexer.MAX_LEXEME_SIZE) throw new LanguageException("Script exceeds the maximun length");
-			if (parameters == null) throw new ArgumentNullException(nameof(parameters));
-			if (commandPrepared == null) throw new ArgumentNullException(nameof(commandPrepared));
+			ArgumentNullException.ThrowIfNull(parameters);
 
-			commandPrepared.Reset();
+			var command = new CommandPrepared { Script = script, IsActionInterface = isActionInterface };
 
-			if (!actionCommands.TryGetValue(script, out commandPrepared.CacheEntry))
+			// The cache is keyed by the body AND the parameter shape the call bound: a Define
+			// fixes the positional list its invocations are journaled against, so a call of a
+			// known body that binds another list is a different Action (see ParameterShape).
+			if (actionCommands.TryGetValue(script, parameters, out CommandCacheEntry cachedAction))
 			{
-				// CACHE MISS: first time this script is seen.
-				Parser parser = ParsersPool.Rent();
+				// CACHE HIT: the Program was already parsed, compiled and its references resolved.
+				// Only the parameters need to be rebound with the new values (SolveParameters).
+				UseExistingAction(command, cachedAction);
+				return command;
+			}
 
-				parser.SetSource(script);
-				commandPrepared.Program = parser.Parse(isQuery: false, isCheck: false);
+			// CACHE MISS: first time this script is seen.
+			Parser parser = ParsersPool.Rent();
 
-				ParsersPool.Return(parser);
+			parser.SetSource(script);
+			command.Program = parser.Parse(isQuery: false, isCheck: false);
 
-				commandPrepared.Program.SetContextInfo();
+			ParsersPool.Return(parser);
 
-				// HasAnyUserParameter excludes the system Now: the classification only
-				// depends on the user parameters (see Parameters.HasAnyUserParameter).
-				if (parameters == EMPTY_PARAMETERS || !parameters.HasAnyUserParameter())
+			command.Program.SetContextInfo();
+
+			// HasAnyUserParameter excludes the system Now: the classification only
+			// depends on the user parameters (see Parameters.HasAnyUserParameter).
+			// The Action interface is excluded too: a command issued through it is an
+			// Action whatever its arity. Classifying it by its empty parameter list
+			// journaled a verb without arguments as a Script row, which a domain
+			// reaction does not observe, so the reaction on that verb never fired.
+			if (!isActionInterface && (parameters == EMPTY_PARAMETERS || !parameters.HasAnyUserParameter()))
+			{
+				// Without user parameters this is a V1 Script: it is journaled as a
+				// Script row carrying its canonical text. The command text is NEVER
+				// rewritten into a synthesized Action — a rewrite at the text level
+				// cannot tell an authored LABEL (an output statement's alias, an
+				// upgrade guard's name) from a VALUE, so it silently changed what the
+				// command meant.
+				command.Entry = JournalEntry.IsScript;
+				command.Program.AdjustCompilationMode(useInterpretedMode: true, this.CompiledModePolicy);
+				command.FormatedScriptForDairy = command.Program.ConvertToString(this.DatabaseType);
+				command.NeedsToSolveReferences = RunsInterpreted(command.Program);
+				return command;
+			}
+
+			// With user parameters this is an Action. One canonical render serves both
+			// roles: it is the Script-row payload / Eval re-render base AND the Action
+			// IDENTITY key.
+			//
+			// The render carries the output statements the author wrote. It must: a
+			// print is part of the command's OUTPUT contract, so two commands whose
+			// mutation is identical but whose prints differ are DIFFERENT Actions and
+			// must not share one cached Program (otherwise the second re-issues the
+			// first's rendered output). It is also what the journal stores, so the
+			// destination replaying an entry rebuilds the body the origin recorded --
+			// output statements included, at the position they were authored.
+			//
+			// The render is DatabaseType-consistent with the rehydration path
+			// (AddKnownActionFromDefine, which rebuilds the Action from the journaled
+			// Define body): keying both paths by it lets a rehydrated Action be matched
+			// -- not duplicated -- on the first live re-issue. The raw text is registered
+			// as an alias so repeated identical calls still fast-hit without re-rendering.
+			command.FormatedScriptForDairy = command.Program.ConvertToString(this.DatabaseType);
+			// A body that renders empty cannot key the cache; fall back to the raw
+			// endpoint text so the non-empty-key contract holds.
+			string identityKey = string.IsNullOrWhiteSpace(command.FormatedScriptForDairy) ? script : command.FormatedScriptForDairy;
+			command.AliasesScript = !string.Equals(identityKey, script, StringComparison.Ordinal);
+
+			// (Assembled Verb) This branch is where a composition becomes a capability
+			// rather than a copy. A body already known is journaled as an INVOCATION of
+			// the existing Action (IsExistingAction) — identity plus fresh arguments —
+			// while a new body is journaled once as its DEFINITION (IsNewAction). One
+			// definition, many exercises: the separation the assembled-verb paper
+			// measures with two same-body performs and a one-definition journal.
+			if (actionCommands.TryGetValue(identityKey, parameters, out CommandCacheEntry existingAction))
+			{
+				// Same body already known (rehydrated, or a differently-spelled
+				// earlier call). Reuse it as an invocation — mirrors the raw cache-hit
+				// path above: the Program is already reference-resolved, only the
+				// per-call parameters rebind.
+				UseExistingAction(command, existingAction);
+				return command;
+			}
+
+			// A new body, as far as this call can tell. Whether it really is new is decided
+			// at admission, under the lock: a concurrent call may admit the same body first.
+			command.Entry = JournalEntry.IsNewAction;
+			command.IdentityKey = identityKey;
+			command.Program.AdjustCompilationMode(useInterpretedMode: false, this.CompiledModePolicy);
+			// On a cache miss, SolveReferences is always needed to resolve the program's full
+			// structure (LValues, RValues, global variables, parameters).
+			command.NeedsToSolveReferences = RunsInterpreted(command.Program);
+			return command;
+		}
+
+		private void UseExistingAction(CommandPrepared command, CommandCacheEntry action)
+		{
+			ArgumentNullException.ThrowIfNull(command);
+			ArgumentNullException.ThrowIfNull(action);
+
+			command.Entry = JournalEntry.IsExistingAction;
+			command.Program = (Program)action.Program;
+			command.CacheEntry = action;
+			command.IdentityKey = null;
+			command.NeedsToSolveReferences = false;
+			command.NeedsToSolveParameters = RunsInterpreted(command.Program);
+		}
+
+		// A compiled Program resolved its references and bound its parameter slots once, when it
+		// was compiled; an interpreted one does both on every run.
+		private bool RunsInterpreted(Program program)
+		{
+			return !program.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
+		}
+
+		// Under the write lock. Returns the command to execute: the prepared one, or a fresh
+		// preparation when the Action it found was evicted in between.
+		private CommandPrepared AdmitCommand(CommandPrepared command, Parameters parameters)
+		{
+			ArgumentNullException.ThrowIfNull(command);
+			ArgumentNullException.ThrowIfNull(parameters);
+
+			if (command.Entry == JournalEntry.IsExistingAction && command.CacheEntry.IsEvicted)
+			{
+				// The attention mechanism evicted the Action after this call found it. Nothing
+				// can evict it again while the lock is held, so preparing anew settles it.
+				command = PrepareCommand(command.Script, parameters, command.IsActionInterface);
+			}
+
+			// The declaration contract is checked against puppet memory first, before anything
+			// below can touch the symbol table: the global signature probe of a new Action
+			// resolves its body, and an interpreted resolution declares the slots it writes.
+			command.Program.ValidateDeclarationsAgainstPuppetMemory(parameters);
+
+			if (command.Entry == JournalEntry.IsNewAction)
+			{
+				if (actionCommands.TryGetValue(command.IdentityKey, parameters, out CommandCacheEntry admittedFirst))
 				{
-					// Without user parameters this is a V1 Script: it is journaled as a
-					// Script row carrying its canonical text. The command text is NEVER
-					// rewritten into a synthesized Action — a rewrite at the text level
-					// cannot tell an authored LABEL (an output statement's alias, an
-					// upgrade guard's name) from a VALUE, so it silently changed what the
-					// command meant.
-					commandPrepared.Entry = JournalEntry.IsScript;
-					commandPrepared.Program.AdjustCompilationMode(useInterpretedMode: true, this.CompiledModePolicy);
-					commandPrepared.FormatedScriptForDairy = commandPrepared.Program.ConvertToString(this.DatabaseType);
+					// A concurrent call admitted the same body first: this one is an invocation.
+					UseExistingAction(command, admittedFirst);
 				}
 				else
 				{
-					// With user parameters this is an Action. One canonical render serves both
-					// roles: it is the Script-row payload / Eval re-render base AND the Action
-					// IDENTITY key.
-					//
-					// The render carries the output statements the author wrote. It must: a
-					// print is part of the command's OUTPUT contract, so two commands whose
-					// mutation is identical but whose prints differ are DIFFERENT Actions and
-					// must not share one cached Program (otherwise the second re-issues the
-					// first's rendered output). It is also what the journal stores, so the
-					// destination replaying an entry rebuilds the body the origin recorded --
-					// output statements included, at the position they were authored.
-					//
-					// The render is DatabaseType-consistent with the rehydration path
-					// (AddKnownActionFromDefine, which rebuilds the Action from the journaled
-					// Define body): keying both paths by it lets a rehydrated Action be matched
-					// -- not duplicated -- on the first live re-issue. The raw text is registered
-					// as an alias so repeated identical calls still fast-hit without re-rendering.
-					commandPrepared.FormatedScriptForDairy = commandPrepared.Program.ConvertToString(this.DatabaseType);
-					// A body that renders empty cannot key the cache; fall back to the raw
-					// endpoint text so the non-empty-key contract holds.
-					string identityKey = string.IsNullOrWhiteSpace(commandPrepared.FormatedScriptForDairy) ? script : commandPrepared.FormatedScriptForDairy;
-
-					if (actionCommands.TryGetValue(identityKey, out CommandCacheEntry existingAction))
-					{
-						// Same body already known (rehydrated, or a differently-spelled
-						// earlier call). Reuse it as an invocation — mirrors the raw cache-hit
-						// path below: the Program is already reference-resolved, only the
-						// per-call parameters rebind.
-						commandPrepared.Entry = JournalEntry.IsExistingAction;
-						commandPrepared.Program = (Program)existingAction.Program;
-						commandPrepared.CacheEntry = existingAction;
-						commandPrepared.NeedsToSolveParameters = !commandPrepared.Program.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
-						if (!string.Equals(identityKey, script, StringComparison.Ordinal)) actionCommands.AddScriptAlias(script, existingAction);
-						return;
-					}
-
-					commandPrepared.Entry = JournalEntry.IsNewAction;
-					var nextActionId = this.TakeAndIncrementActionId();
-					commandPrepared.Program.AdjustCompilationMode(useInterpretedMode: false, this.CompiledModePolicy);
 					// A2 (reactions ref-resolution): freeze the Action's resolved global
 					// signature HERE too, not only when a Define is replayed
 					// (AddKnownActionFromDefine). A Reaction observing this Action seeds its own
@@ -2273,36 +3334,62 @@ namespace Puppeteer.EventSourcing
 					// @parameters reached the matcher unresolved and the match never completed —
 					// the projection silently did not fire until a restart replayed the Define.
 					// The signature must not depend on whether this process defined the Action or
-					// read it back.
-					commandPrepared.CacheEntry = actionCommands.Add(
-						nextActionId,
-						identityKey,
-						commandPrepared.Program,
-						FreezeGlobalSignature(identityKey, parameters));
-					if (!string.Equals(identityKey, script, StringComparison.Ordinal)) actionCommands.AddScriptAlias(script, commandPrepared.CacheEntry);
+					// read it back. It reads the actor's globals, so it is taken under the lock.
+					command.CacheEntry = actionCommands.Add(
+						this.TakeAndIncrementActionId(),
+						command.IdentityKey,
+						command.Program,
+						parameters,
+						parameters.ParametersAsString(),
+						FreezeGlobalSignature(command.IdentityKey, parameters));
 				}
-				// On a cache miss, SolveReferences is always needed to resolve the program's full
-				// structure (LValues, RValues, global variables, parameters).
-				commandPrepared.NeedsToSolveReferences = !commandPrepared.Program.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
 			}
-			else
-			{
-				// CACHE HIT: the Program was already parsed, compiled and its references resolved.
-				// Only the parameters need to be rebound with the new values (SolveParameters).
-				commandPrepared.Entry = JournalEntry.IsExistingAction;
-				commandPrepared.Program = (Program)commandPrepared.CacheEntry.Program;
-				commandPrepared.NeedsToSolveParameters = !commandPrepared.Program.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
-			}
+
+			if (command.AliasesScript) actionCommands.AddScriptAlias(command.Script, command.CacheEntry);
+			return command;
+		}
+
+		// Write-lock phase timing (LabInstrumentation.WriteLockTimingEnabled). A mark of 0
+		// means timing is off, so every call below is a single branch in production.
+		private static long StartWriteLockPhaseMark()
+		{
+			return LabInstrumentation.WriteLockTimingEnabled ? Stopwatch.GetTimestamp() : 0;
+		}
+
+		private static void MarkWriteLockPhase(LabInstrumentation.WriteLockPhase phase, ref long mark)
+		{
+			LabInstrumentation.OnWriteLockPhaseEnded?.Invoke(phase);
+			if (mark == 0) return;
+			long now = Stopwatch.GetTimestamp();
+			LabInstrumentation.AddWriteLockPhaseTicks(phase, now - mark);
+			mark = now;
+		}
+
+		private static void EndWriteLockHold(long holdMark)
+		{
+			if (holdMark == 0) return;
+			LabInstrumentation.AddWriteLockPhaseTicks(LabInstrumentation.WriteLockPhase.Hold, Stopwatch.GetTimestamp() - holdMark);
+			LabInstrumentation.IncrementWriteLockHolds();
+		}
+
+		// Prepares the journal's arguments blob outside the write lock. An actor without a
+		// journal never writes one, so it pays nothing.
+		private JournalArguments PrepareJournalArguments(Parameters parameters)
+		{
+			ArgumentNullException.ThrowIfNull(parameters);
+			return dairy == null ? JournalArguments.NotJournaled : parameters.PrepareJournalArguments(this.DatabaseType);
 		}
 
 		// Executes the already-prepared program under the write lock.
 		// Flow: LoadArguments -> SolveReferences/SolveParameters -> Perform -> persist to the journal.
 		// writeNewEntry is false during rehydration (RecoveringState) so events are not re-persisted.
-		private string ExecuteCommandWithWriteLock(CommandPrepared commandPrepared, Parameters parameters, DateTime now, string Ip, string User, bool recomputeEvalParameters = true)
+		private string ExecuteCommandWithWriteLock(CommandPrepared commandPrepared, Parameters parameters, JournalArguments journalArguments, DateTime now, string Ip, string User, out long journaledEntryId, bool recomputeEvalParameters = true)
 		{
 			if (commandPrepared == null) throw new ArgumentNullException(nameof(commandPrepared));
 			if (parameters == null) throw new ArgumentNullException(nameof(parameters));
+			ArgumentNullException.ThrowIfNull(journalArguments);
 
+			journaledEntryId = 0;
 			string result = null;
 			bool executionError = false;
 			// SuppressReactionJournaling (follower mode, Stage 2): lets the
@@ -2318,6 +3405,7 @@ namespace Puppeteer.EventSourcing
 			bool writeNewEntry = dairy != null && !symbolTable.RecoveringState
 				&& !(SuppressReactionJournaling && InReactionAction);
 			long nextEntryId = -1;
+			long phaseMark = StartWriteLockPhaseMark();
 
 			// recomputeEvalParameters:false on the check-then-command path — the WriteLock
 			// re-check already evaluated Eval params once (command-time); the command reuses
@@ -2326,6 +3414,20 @@ namespace Puppeteer.EventSourcing
 
 			if (commandPrepared.NeedsToSolveReferences) commandPrepared.Program.SolveReferences(parameters, withStaticValidation: true);
 			if (commandPrepared.NeedsToSolveParameters) commandPrepared.Program.SolveParameters(parameters);
+			// A compiled program that has not been built yet (a new Action, or a Script under
+			// AlwaysCompiled) is built here, before an entry id is reserved, so a body the
+			// static validation refuses journals nothing -- the same outcome the interpreted
+			// path gets from the SolveReferences above. Built lazily inside Perform, the
+			// refusal arrived after the reservation and was journaled as an entry that can
+			// never run, so the journal depended on the compilation policy.
+			if ((commandPrepared.Entry == JournalEntry.IsNewAction || commandPrepared.Entry == JournalEntry.IsScript)
+				&& commandPrepared.Program.IsCompiledMode && this.CompiledModePolicy != CompilationModePolicy.AlwaysInterpreted)
+				commandPrepared.Program.Build(parameters);
+
+			// The inputs are final here (Eval computed, re-check done): fix the journaled
+			// arguments BEFORE the Program runs, so they are the ones the command received.
+			if (writeNewEntry) journalArguments.Complete();
+			MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Bind, ref phaseMark);
 
 			// Hoisted out of the try so the write-time-failure catch can reuse the Define
 			// entry id it reserved here: a failed PARAMETRIC command journals a self-contained
@@ -2359,6 +3461,7 @@ namespace Puppeteer.EventSourcing
 				commandPrepared.Program.EntryId = nextEntryId;
 
 				result = Perform(commandPrepared.Program, parameters);
+				MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Perform, ref phaseMark);
 
 				// Eval determinism: the dairy snapshot was taken in PrepareCommand
 				// BEFORE Perform, when EvalStatement.forDairy was still null — that
@@ -2386,28 +3489,21 @@ namespace Puppeteer.EventSourcing
 						case JournalEntry.IsScript:
 							if (!String.IsNullOrWhiteSpace(commandPrepared.FormatedScriptForDairy))
 							{
-								dairy.WriteScriptEntry(nextEntryId, commandPrepared.FormatedScriptForDairy, now, commandPrepared.Program.LastExposeData);
+								dairy.WriteScriptEntry(nextEntryId, commandPrepared.FormatedScriptForDairy, now);
 							}
-							// B.2 ext: publish into the last-executed-script sliding
-							// window. Followers that consume this entry immediately
-							// afterwards (push-mode Reactions / Cue feeds) can reuse
-							// the parsed Program via TryGetLastExecutedScript and
-							// skip the parse. ActionEvents already benefit from
-							// actionCommands LRU and are intentionally NOT cached here.
-							PublishLastExecutedScript(nextEntryId, commandPrepared.Program);
 							break;
 
 						case JournalEntry.IsExistingAction:
-							argumentValues = parameters.ArgumentsAsString(this.DatabaseType);
+							argumentValues = journalArguments.Value;
 							var actionId = commandPrepared.CacheEntry.Id;
-							dairy.WriteInvocationEntry(actionId, nextEntryId, now, argumentValues, commandPrepared.Program.LastExposeData);
+							dairy.WriteInvocationEntry(actionId, nextEntryId, now, argumentValues);
 							break;
 
 						case JournalEntry.IsNewAction:
 							if (actionCommands == null) throw new LanguageException("commandsCache is null");
 
 							var nextActionId = commandPrepared.CacheEntry.Id;
-							argumentValues = parameters.ArgumentsAsString(this.DatabaseType);
+							argumentValues = journalArguments.Value;
 							// Phase 4 cutover: emit Define + first Invocation as TWO
 							// journal rows atomically. defineText is the canonical
 							// `define action <id> (<params>) as <body> end;`
@@ -2425,8 +3521,7 @@ namespace Puppeteer.EventSourcing
 								defineEntryIdForCutover,
 								nextEntryId,
 								now,
-								argumentValues,
-								commandPrepared.Program.LastExposeData);
+								argumentValues);
 							break;
 						default:
 							throw new LanguageException($"The dairy entry is not valid: {commandPrepared.Entry}");
@@ -2435,76 +3530,137 @@ namespace Puppeteer.EventSourcing
 			}
 			catch (Exception executionEx)
 			{
+				DiscardDeferredTellPairElisions(nextEntryId);
 				if (executionError && writeNewEntry && nextEntryId >= 0)
 				{
-					commandPrepared.FormatedScriptForDairy = commandPrepared.Program.ConvertToString(dairy.DatabaseType);
-					if (!String.IsNullOrWhiteSpace(commandPrepared.FormatedScriptForDairy))
+					try
 					{
-						// The attempted command is persisted WHOLE in the journal (without an error tag).
-						// The failure information lives in the IPuppeteerLogger.Error sink and can reach
-						// the host via custom logger injection (Serilog/MEL/NLog/bridge-to-email). This
-						// way the journal is a faithful record of the attempted commands, not a transport
-						// channel for error metadata.
-						Logger.Error(
-							$"Script execution failed at write-time. EntryId={nextEntryId}, OccurredAt={now:O}, Script:\n{commandPrepared.FormatedScriptForDairy}",
-							executionEx);
-
-						// The entry must be SELF-CONTAINED so replay reproduces the attempted command
-						// faithfully and fails the SAME way (permissively logged and skipped). For a
-						// PARAMETRIC command the body alone is NOT replayable: it references the
-						// @parameters as bare identifiers (the journal never carries '@') and lacks the
-						// `define action (<params>)` declaration that binds them, so a plain Script row
-						// would die on replay with "Variable '<name>' has not been defined" (or break the
-						// compiled framing the body needs) on every restart — indistinguishable from real
-						// corruption. So we mirror the happy-path shape for the command's Entry kind.
-						switch (commandPrepared.Entry)
-						{
-							case JournalEntry.IsNewAction:
-								// First invocation of a parametric command: emit Define + first Invocation
-								// atomically, reusing the Define id reserved before Perform — no id gap.
-								int newActionId = commandPrepared.CacheEntry.Id;
-								string defineText = DefineActionStatement.ComposeJournalText(
-									newActionId,
-									parameters.UserParametersAsCanonicalText(),
-									commandPrepared.Program.ConvertToString(this.DatabaseType));
-								dairy.WriteDefineWithFirstInvocation(
-									newActionId,
-									defineText,
-									defineEntryIdForCutover,
-									nextEntryId,
-									now,
-									parameters.ArgumentsAsString(this.DatabaseType),
-									null);
-								break;
-
-							case JournalEntry.IsExistingAction:
-								// The action body was declared by an earlier entry; only the invocation
-								// (with this call's argument values) is new and self-contained.
-								dairy.WriteInvocationEntry(
-									commandPrepared.CacheEntry.Id,
-									nextEntryId,
-									now,
-									parameters.ArgumentsAsString(this.DatabaseType),
-									null);
-								break;
-
-							default:
-								// A non-parametric Script: the rendered body
-								// is already a complete, replayable sentence — persist it as-is.
-								dairy.WriteScriptEntry(nextEntryId, commandPrepared.FormatedScriptForDairy, now, null);
-								break;
-						}
+						JournalFailedAct(commandPrepared, parameters, journalArguments, now, defineEntryIdForCutover, nextEntryId, executionEx);
+					}
+					catch (Exception failedActWriteFailure)
+					{
+						// The failed act is not rolled back in memory -- its replay fails the
+						// same way and leaves the same partial effects -- so a journal that
+						// lacks it is behind the memory exactly as for an act that succeeded.
+						throw StopServing(failedActWriteFailure, nextEntryId);
 					}
 				}
 				if (executionError) throw;
 				// executionError == false: the IN-MEMORY execution already succeeded and the failure
-				// occurred while journaling the command (e.g. serializing arguments/signature).
-				// Memory advanced but the diary did not -> on replay the command disappears (silent
-				// loss). A command executed-but-not-persisted is corrupt state: it is
-				// propagated, never swallowed. (There is no useful backup here: the script already executed and
-				// the fallback WriteScriptEntry only applies to EXECUTION failures.)
-				commandLineError = commandPrepared.Program.GetCommandErrorLine();
+				// occurred while journaling the command (rendering the entry, serializing the
+				// arguments, or the backend write itself). Memory advanced and the journal may
+				// not hold the act: the actor stops serving (StopServing) instead of letting the
+				// next request read, or build on, a state the journal cannot rebuild.
+				if (writeNewEntry) throw StopServing(executionEx, nextEntryId);
 				throw;
+			}
+
+			MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Journal, ref phaseMark);
+			RunPostCommitHousekeeping(commandPrepared, nextEntryId, writeNewEntry);
+			MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Housekeeping, ref phaseMark);
+
+			// The id reserved for THIS command under the write lock, or 0 when it journaled
+			// nothing. Callers that key a second write by the command's entry (the playbill)
+			// take it from here: the handler's EntryId, read after the lock is released, may
+			// already belong to a later command.
+			if (writeNewEntry) journaledEntryId = nextEntryId;
+
+			return result;
+		}
+
+		// The attempted command is persisted WHOLE in the journal after its execution failed.
+		// Extracted from ExecuteCommandWithWriteLock's catch so that a failure of this write is
+		// told apart from the execution failure it records.
+		private void JournalFailedAct(CommandPrepared commandPrepared, Parameters parameters, JournalArguments journalArguments,
+			DateTime now, long defineEntryIdForCutover, long nextEntryId, Exception executionEx)
+		{
+			ArgumentNullException.ThrowIfNull(commandPrepared);
+			ArgumentNullException.ThrowIfNull(parameters);
+			ArgumentNullException.ThrowIfNull(journalArguments);
+			ArgumentNullException.ThrowIfNull(executionEx);
+
+			commandPrepared.FormatedScriptForDairy = commandPrepared.Program.ConvertToString(dairy.DatabaseType);
+			if (!String.IsNullOrWhiteSpace(commandPrepared.FormatedScriptForDairy))
+			{
+				// The attempted command is persisted WHOLE in the journal (without an error tag).
+				// The failure information lives in the IPuppeteerLogger.Error sink and can reach
+				// the host via custom logger injection (Serilog/MEL/NLog/bridge-to-email). This
+				// way the journal is a faithful record of the attempted commands, not a transport
+				// channel for error metadata.
+				Logger.Error(
+					$"Script execution failed at write-time. EntryId={nextEntryId}, OccurredAt={now:O}, Script:\n{commandPrepared.FormatedScriptForDairy}",
+					executionEx);
+
+				// The entry must be SELF-CONTAINED so replay reproduces the attempted command
+				// faithfully and fails the SAME way (permissively logged and skipped). For a
+				// PARAMETRIC command the body alone is NOT replayable: it references the
+				// @parameters as bare identifiers (the journal never carries '@') and lacks the
+				// `define action (<params>)` declaration that binds them, so a plain Script row
+				// would die on replay with "Variable '<name>' has not been defined" (or break the
+				// compiled framing the body needs) on every restart — indistinguishable from real
+				// corruption. So we mirror the happy-path shape for the command's Entry kind.
+				switch (commandPrepared.Entry)
+				{
+					case JournalEntry.IsNewAction:
+						// First invocation of a parametric command: emit Define + first Invocation
+						// atomically, reusing the Define id reserved before Perform — no id gap.
+						int newActionId = commandPrepared.CacheEntry.Id;
+						string defineText = DefineActionStatement.ComposeJournalText(
+							newActionId,
+							parameters.UserParametersAsCanonicalText(),
+							commandPrepared.Program.ConvertToString(this.DatabaseType));
+						dairy.WriteDefineWithFirstInvocation(
+							newActionId,
+							defineText,
+							defineEntryIdForCutover,
+							nextEntryId,
+							now,
+							journalArguments.Value);
+						break;
+
+					case JournalEntry.IsExistingAction:
+						// The action body was declared by an earlier entry; only the invocation
+						// (with this call's argument values) is new and self-contained.
+						dairy.WriteInvocationEntry(
+							commandPrepared.CacheEntry.Id,
+							nextEntryId,
+							now,
+							journalArguments.Value);
+						break;
+
+					default:
+						// A non-parametric Script: the rendered body
+						// is already a complete, replayable sentence — persist it as-is.
+						dairy.WriteScriptEntry(nextEntryId, commandPrepared.FormatedScriptForDairy, now);
+						break;
+				}
+			}
+		}
+
+		// Housekeeping for a command that has already executed and journaled. It is kept
+		// out of the reserve-execute-write path above so that path reads as exactly what
+		// it is, with no bookkeeping interleaved between the write and the return. Same
+		// write lock, same relative order as before: only the lexical home changed.
+		//
+		// The two halves are complementary decisions about the executed Program's AST,
+		// which is why they belong in one place: an IsScript Program is PUBLISHED into
+		// the window (whose consumers walk its statements, so it must keep its AST),
+		// while an Action Program, which no consumer walks, RELEASES it.
+		private void RunPostCommitHousekeeping(CommandPrepared commandPrepared, long entryId, bool writeNewEntry)
+		{
+			ArgumentNullException.ThrowIfNull(commandPrepared);
+
+			if (deferredTellPairElisions.Count > 0) EmitDeferredTellPairElisions(entryId);
+
+			if (writeNewEntry && commandPrepared.Entry == JournalEntry.IsScript)
+			{
+				// B.2 ext: publish into the last-executed-script sliding
+				// window. Followers that consume this entry immediately
+				// afterwards (push-mode Reactions / Cue feeds) can reuse
+				// the parsed Program via TryGetLastExecutedScript and
+				// skip the parse. ActionEvents already benefit from
+				// actionCommands LRU and are intentionally NOT cached here.
+				PublishLastExecutedScript(entryId, commandPrepared.Program);
 			}
 
 			// B.1c: free the resolved AST of the compiled Program now that it
@@ -2522,8 +3678,6 @@ namespace Puppeteer.EventSourcing
 			{
 				commandPrepared.Program.ReleaseStatements(this.DatabaseType);
 			}
-
-			return result;
 		}
 
 		internal string PerformCmd(string script, Parameters parameters)
@@ -2531,53 +3685,89 @@ namespace Puppeteer.EventSourcing
 			return PerformCmd(script, parameters, DateTime.Now);
 		}
 
+		// The Action interface (ActorV2): the command is journaled as an Action even when it
+		// binds no user parameters.
+		// journaledEntryId: the entry this command journaled, 0 when it journaled nothing.
+		internal string PerformActionCmd(string script, Parameters parameters, out long journaledEntryId)
+		{
+			return PerformCmd(script, parameters, DateTime.Now, isActionInterface: true, out journaledEntryId);
+		}
+
+		internal string PerformCmd(string script, Parameters parameters, DateTime now)
+		{
+			return PerformCmd(script, parameters, now, isActionInterface: false, out _);
+		}
+
 		// PerformCmd (sync): executes a source against the actor and persists to the journal.
-		// Concurrency: WRITE LOCK — a single thread at a time. Uses _reusableCommandPrepared (shared instance).
+		// Concurrency: prepared before the WRITE LOCK, admitted and executed under it (see PrepareCommand).
 		// Cache: actionCommands — Programs with parameters are compiled and cached with an ActionId.
 		// Journal: writes the event (Script or Action) to the diary if not in rehydration.
-		internal string PerformCmd(string script, Parameters parameters, DateTime now)
+		private string PerformCmd(string script, Parameters parameters, DateTime now, bool isActionInterface, out long journaledEntryId)
 		{
 			if (script.Length > Lexer.MAX_LEXEME_SIZE) throw new LanguageException("Script exceeds the maximun length");
 			if (parameters == null) throw new LanguageException("Can not send null parameters");
+
+			journaledEntryId = 0;
 
 			// Before touching any shared state: a nested command on this same actor is
 			// rejected with the contract, not with a raw threading error.
 			GuardAgainstNestedPerform(PERFORM_COMMAND, script);
 
+			// Outside the write lock, while requests are parallel (see JournalArguments).
+			JournalArguments journalArguments = PrepareJournalArguments(parameters);
+
 			string result = null;
+			// Captured inside the exclusive section, dispatched outside it (see
+			// TryCaptureMisfire / RaiseMisfire).
+			Misfire capturedMisfire = null;
 
 			try
 			{
-				commandLineError = "";
 				runningScript = script;
 
 				string Ip = "";
 				string User = "";
 
-				rwLock.EnterWriteLock();
+				CommandPrepared command = PrepareCommand(script, parameters, isActionInterface);
+
+				// Now is a SYSTEM parameter injected by the framework (V1 and V2) with
+				// the command's value. It is per-call (thread-safe) and visible to pattern
+				// matching as id.IsParameter, but it is EXCLUDED from the Action signature
+				// and from the argument blob (Parameters.IsSystemNow). It is injected AFTER
+				// PrepareCommand so the IsScript/IsNewAction decision observes
+				// only the user parameters, not the system Now.
+				// Lever 1: it is only injected if the program references @Now (ReferencesNow);
+				// commands that do not use the clock pay neither box nor set. OccurredAt comes from the
+				// local 'now', not from the parameter. Lever 3: typed SetNow (no lookup+ImplicitCast).
+				if (parameters != EMPTY_PARAMETERS && command.Program.ReferencesNow)
+				{
+					parameters.SetNow(now);
+				}
+
+				long lockMark = StartWriteLockPhaseMark();
+				EnterWriteLockToServe();
+				MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Wait, ref lockMark);
+				long holdMark = lockMark;
 
 				try
 				{
-					PrepareCommandProgram(script, parameters, _reusableCommandPrepared);
+					command = AdmitCommand(command, parameters);
+					MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Admit, ref lockMark);
 
-					// Now is a SYSTEM parameter injected by the framework (V1 and V2) with
-					// the command's value. It is per-call (thread-safe) and visible to pattern
-					// matching as id.IsParameter, but it is EXCLUDED from the Action signature
-					// and from the argument blob (Parameters.IsSystemNow). It is injected AFTER
-					// PrepareCommandProgram so the IsScript/IsNewAction decision observes
-					// only the user parameters, not the system Now.
-					// Lever 1: it is only injected if the program references @Now (ReferencesNow);
-					// commands that do not use the clock pay neither box nor set. OccurredAt comes from the
-					// local 'now', not from the parameter. Lever 3: typed SetNow (no lookup+ImplicitCast).
-					if (parameters != EMPTY_PARAMETERS && _reusableCommandPrepared.Program.ReferencesNow)
+					long entryIdBeforeEnact = this.EntryId;
+					try
 					{
-						parameters.SetNow(now);
+						result = ExecuteCommandWithWriteLock(command, parameters, journalArguments, now, Ip, User, out journaledEntryId);
 					}
-
-					result = ExecuteCommandWithWriteLock(_reusableCommandPrepared, parameters, now, Ip, User);
+					catch (Exception enactException)
+					{
+						TryCaptureMisfire(entryIdBeforeEnact, now, enactException, command.Program, out capturedMisfire);
+						throw;
+					}
 				}
 				finally
 				{
+					EndWriteLockHold(holdMark);
 					rwLock.ExitWriteLock();
 					// Post-commit fan-out: the journal entry is already durable, so the
 					// record-written subscribers are notified OUTSIDE the exclusive
@@ -2595,28 +3785,31 @@ namespace Puppeteer.EventSourcing
 				// sentence is durable before delivery is attempted, and transport
 				// failures do not roll back the journal — coherent with the signed
 				// principle "delivery is the transport's problem; correlation is the
-				// journal's". GetAwaiter().GetResult() blocks because PerformCmd is
-				// sync; tests use InMemoryTransport which completes synchronously.
-				if (symbolTable.PendingTellCount > 0)
-				{
-					ITransport transportSnapshot = Transport;
-					while (symbolTable.TryDequeuePendingTell(out TellEnvelope envelope))
-					{
-						// Shadow isolation (S1): cross-actor Tells are dropped — a
-						// shadow produces zero external effect. The envelope was
-						// built (and journaled in the shadow's own storage) but is
-						// never delivered to the real target actor.
-						if (IsShadow) continue;
-						if (transportSnapshot != null)
-						{
-							transportSnapshot.SendAsync(envelope).GetAwaiter().GetResult();
-						}
-					}
-				}
+				// journal's".
+				//
+				// The actor is synchronous INSIDE the assembled verb — the author's domain
+				// methods and constructors run on one thread, under one lock, because the
+				// act has to be one consistent thing. That island ends at the actor's
+				// edge, and this drain is already past it. So the handover does not wait
+				// for delivery: it is the transport's from the moment it is handed over,
+				// which is what ITransport already says ("the retry / timeout / dead
+				// letter / backoff policy lives in the implementation, NOT in Puppeteer").
+				// That also puts tell back alongside its two siblings: a push hands its
+				// document to IOutputSink and returns, and the outbox is pumped by the
+				// host through OutboxRelay.Dispatch.
+				HandOverPendingTells();
+
+				// Attention mechanism: the commitments this command armed. Same post-commit
+				// position as the tell drain, for the same reason — the arming sentence is
+				// durable before the clock is asked anything.
+				DrainPendingArmings();
 			}
 			catch (Exception e)
 			{
 				Debug.WriteLine($"PerformCmd {DateTime.Now} errorType:{e.GetType()} errorDescri:{e.Message} script:{script}");
+				// The write lock is already released here (the inner finally ran), so the
+				// observers do not run inside the exclusive section.
+				RaiseMisfire(capturedMisfire, e);
 				throw;
 			}
 
@@ -2642,12 +3835,18 @@ namespace Puppeteer.EventSourcing
 		}
 
 		// PerformCmdAsync: async version of PerformCmd.
-		// Concurrency: uses _block (SemaphoreSlim) instead of rwLock.EnterWriteLock, but still guarantees
-		// mutual exclusion. Uses local variables (not _reusableCommandPrepared) because
-		// preparation and execution may be on different async continuations.
-		// Cache and journal: same logic as PrepareCommandProgram/ExecuteCommandWithWriteLock but inline.
-		// Persistence to the journal (dairy.Write*Async) is done OUTSIDE the write lock so as not to block
-		// other readers during I/O.
+		// Concurrency: _block (SemaphoreSlim) queues the async callers without parking a thread
+		// each on the write lock; the write lock then excludes them from every other endpoint.
+		// Preparation, admission, execution and journal are the sync path's (PrepareCommand /
+		// AdmitCommand / ExecuteCommandWithWriteLock).
+		//
+		// The journal row is appended UNDER the write lock, as on every other command path.
+		// Entry ids are reserved under that lock and the journal is appended in arrival
+		// order, so the only way rows land in EntryId order is that the writer that reserved
+		// an id also appends it before releasing the lock. Appending after the release let
+		// another endpoint reserve and append a later id first: an invocation could precede
+		// the Define of its Action, and replay dropped it as an orphan. Only the tell handover,
+		// which follows the commit, is awaited.
 		internal async Task<string> PerformCmdAsync(string script, Parameters parameters)
 		{
 			ArgumentNullException.ThrowIfNull(script);
@@ -2661,112 +3860,22 @@ namespace Puppeteer.EventSourcing
 			GuardAgainstNestedPerform(PERFORM_COMMAND, script);
 
 			string result = null;
-			JournalEntry entry = JournalEntry.Unknown;
-			string formatedScriptForDairy = null;
-			Program program;
-			string Ip;
-			string User;
 			DateTime now = DateTime.MinValue;
+			// Captured inside the exclusive section, dispatched outside it (see
+			// TryCaptureMisfire / RaiseMisfire).
+			Misfire capturedMisfire = null;
 
-			CommandCacheEntry commandCacheEntry = null;
+			// Outside the writers' exclusion, while requests are parallel (see JournalArguments).
+			JournalArguments journalArguments = PrepareJournalArguments(parameters);
 
-			bool needsToSolveParameters = false;
-			bool needsToSolveReferences = false;
-			bool executionError = false;
-			// Same gate as the sync path (ExecuteCommandWithWriteLock): it only
-			// suppresses journaling when we are INSIDE a Reaction's .Do(...) Action
-			// (InReactionAction == true). Other direct user PerformCmds
-			// journal normally even with the flag on.
-			bool writeNewEntry = dairy != null && !symbolTable.RecoveringState
-				&& !(SuppressReactionJournaling && InReactionAction);
-			long nextEntryId = -1;
-			Exception executionException = null;
+			// Prepared before the write lock, admitted under it (see PrepareCommand).
+			CommandPrepared command = PrepareCommand(script, parameters, isActionInterface: false);
 
 			await _block.WaitAsync();
 
 			try
 			{
-				if (!actionCommands.TryGetValue(script, out commandCacheEntry))
-				{
-					// CACHE MISS: parse, compile and (optionally) cache.
-					// Same logic as PrepareCommandProgram but with local variables.
-					Parser parser = ParsersPool.Rent();
-
-					parser.SetSource(script);
-					program = parser.Parse(isQuery: false, isCheck: false);
-
-					ParsersPool.Return(parser);
-
-					program.SetContextInfo();
-
-					// HasAnyUserParameter excludes the system Now (see the sync path).
-					if (parameters == EMPTY_PARAMETERS || !parameters.HasAnyUserParameter())
-					{
-						// Without user parameters this is a V1 Script, journaled as a Script
-						// row carrying its canonical text (parallel to the sync branch). The
-						// command text is never rewritten into a synthesized Action.
-						entry = JournalEntry.IsScript;
-						program.AdjustCompilationMode(useInterpretedMode: true, this.CompiledModePolicy);
-						formatedScriptForDairy = program.ConvertToString(this.DatabaseType);
-						needsToSolveReferences = !program.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
-					}
-					else
-					{
-						// See PrepareCommandProgram: one canonical render serves both roles here.
-						// It is the Script-row payload AND the Action IDENTITY key, and it carries
-						// the output statements the author wrote -- a print is part of the output
-						// contract, so commands differing only in their prints are different
-						// Actions. The render is DatabaseType-consistent with the rehydration path
-						// (AddKnownActionFromDefine) so a rehydrated Action is matched instead of
-						// duplicated on the first live re-issue. Raw text aliased for fast
-						// subsequent hits.
-						formatedScriptForDairy = program.ConvertToString(this.DatabaseType);
-						// Empty render: fall back to raw text so the non-empty-key contract holds
-						// (see PrepareCommandProgram).
-						string identityKey = string.IsNullOrWhiteSpace(formatedScriptForDairy) ? script : formatedScriptForDairy;
-
-						if (actionCommands.TryGetValue(identityKey, out CommandCacheEntry existingAction))
-						{
-							entry = JournalEntry.IsExistingAction;
-							program = existingAction.Program;
-							commandCacheEntry = existingAction;
-							needsToSolveReferences = false;
-							needsToSolveParameters = !program.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
-							if (!string.Equals(identityKey, script, StringComparison.Ordinal)) actionCommands.AddScriptAlias(script, existingAction);
-						}
-						else
-						{
-							entry = JournalEntry.IsNewAction;
-							var nextActionId = this.TakeAndIncrementActionId();
-							program.AdjustCompilationMode(useInterpretedMode: false, this.CompiledModePolicy);
-							// A2: freeze the global signature on the async live path too — see the
-							// sync twin in PrepareCommandProgram for why an empty map left a
-							// Reaction unable to resolve the observed Action under AlwaysInterpreted.
-							commandCacheEntry = actionCommands.Add(
-								nextActionId,
-								identityKey,
-								program,
-								FreezeGlobalSignature(identityKey, parameters));
-							if (!string.Equals(identityKey, script, StringComparison.Ordinal)) actionCommands.AddScriptAlias(script, commandCacheEntry);
-							needsToSolveReferences = !program.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
-						}
-					}
-				}
-				else
-				{
-					// CACHE HIT: Program already compiled, references already resolved.
-					// Only rebind parameters (SolveParameters) if interpreted mode.
-					entry = JournalEntry.IsExistingAction;
-					program = commandCacheEntry.Program;
-					needsToSolveReferences = !program.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
-					needsToSolveParameters = !program.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
-				}
-
-				commandLineError = "";
-
-				Ip = "";
-				User = "";
-
+				runningScript = script;
 				now = DateTime.Now;
 
 				// Now is a SYSTEM parameter injected by the framework (V1 and V2),
@@ -2774,149 +3883,39 @@ namespace Puppeteer.EventSourcing
 				// IsScript/IsNewAction decision was already made above over the user
 				// parameters, so injecting Now here does not alter it.
 				// Lever 1: only if the program references @Now. Lever 3: typed SetNow.
-				if (parameters != EMPTY_PARAMETERS && program.ReferencesNow)
+				if (parameters != EMPTY_PARAMETERS && command.Program.ReferencesNow)
 				{
 					parameters.SetNow(now);
 				}
 
-				// Phase 4 of the Action refactor: take BOTH entry ids upfront
-				// when this is a first invocation (IsNewAction) so the Define row
-				// precedes the Invocation row in the monotonic journal. See
-				// matching block in ExecuteCommandWithWriteLock for rationale.
-				long defineEntryIdForCutover = -1;
-
-				// The write lock spans PREPARATION AND EXECUTION, and a single finally
-				// releases it — the shape the two synchronous command paths already have
-				// (PerformCmd, PerformCheckThenCmd), where preparation is protected because
-				// it lives inside the method the try wraps. Here preparation is inlined (see
-				// the header comment on why this path cannot share _reusableCommandPrepared),
-				// so the protection has to be stated. It matters because SolveReferences runs
-				// the static validation: a script that is syntactically valid but references
-				// an unknown member fails HERE, after the lock is held. Without this finally
-				// covering it, the throw escaped still owning the lock, and since
-				// ReaderWriterLockSlim ownership is thread-affine and never reclaimed, the
-				// actor stayed wedged: the same thread was refused by the nested-command
-				// guard, every other thread blocked forever on the acquire. A statically
-				// refused command now leaves the actor exactly as usable as one that failed
-				// at execution time.
-				//
-				// Preparation cannot move outside the lock the way the read-only paths place
-				// it (PerformQry, PerformChk, PerformEmit): SolveReferences resolves and
-				// declares globals in the SymbolTable that read-lock holders observe
-				// concurrently, so it belongs under the writer's exclusion.
-				//
-				// The release stays BEFORE the journal awaits below: the lock is thread-affine
-				// and must not be held across a continuation.
-				rwLock.EnterWriteLock();
+				// The lock is thread-affine: nothing inside this section awaits.
+				long lockMark = StartWriteLockPhaseMark();
+				EnterWriteLockToServe();
+				MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Wait, ref lockMark);
+				long holdMark = lockMark;
 
 				try
 				{
-					program.LoadArguments(parameters);
+					command = AdmitCommand(command, parameters);
+					MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Admit, ref lockMark);
 
-					if (needsToSolveReferences) program.SolveReferences(parameters, withStaticValidation: true);
-					if (needsToSolveParameters) program.SolveParameters(parameters);
-
-					// Execution is the only region whose failure is CAPTURED instead of
-					// propagated: an act that ran and failed still happened, so it is
-					// journaled and the exception is rethrown after the commit (below). A
-					// preparation failure is the opposite — the act never began, so it must
-					// escape this catch and journal NOTHING. That is why the two regions keep
-					// separate try blocks even though both are covered by the same lock.
+					long entryIdBeforeEnact = this.EntryId;
 					try
 					{
-						runningScript = script;
-						if (writeNewEntry)
-						{
-							if (entry == JournalEntry.IsNewAction)
-							{
-								defineEntryIdForCutover = this.TakeAndIncrementEntryId();
-							}
-							nextEntryId = this.TakeAndIncrementEntryId();
-						}
-
-						// Plan 6 (A): propagate entry id for ack-side elision (see
-						// matching comment in ExecuteCommandWithWriteLock).
-						program.EntryId = nextEntryId;
-
-						result = Perform(program, parameters);
-
-						// Eval determinism: re-render of the dairy snapshot post-Perform
-						// (mirror of the sync path in ExecuteCommandWithWriteLock). The snapshot
-						// was taken before Perform with EvalStatement.forDairy==null, that is why
-						// it emitted the non-deterministic literal `Eval(<expr>);`. Now executed,
-						// each executed Eval journals its EVALUATED form.
-						if (program.HasEval)
-						{
-							program.InvalidateDairyRenderCache();
-							formatedScriptForDairy = program.ConvertToString(this.DatabaseType);
-						}
+						result = ExecuteCommandWithWriteLock(command, parameters, journalArguments, now, "", "", out _);
 					}
-					catch (Exception e)
+					catch (Exception enactException)
 					{
-						executionException = e;
-						executionError = true;
-						commandLineError = program.GetCommandErrorLine();
+						TryCaptureMisfire(entryIdBeforeEnact, now, enactException, command.Program, out capturedMisfire);
+						throw;
 					}
 				}
 				finally
 				{
+					EndWriteLockHold(holdMark);
 					rwLock.ExitWriteLock();
-				}
-
-				if (writeNewEntry && !String.IsNullOrWhiteSpace(formatedScriptForDairy))
-				{
-					if (executionError)
-					{
-						// The whole script goes to the journal; the error travels via IPuppeteerLogger.Error
-						// with the full context (entryId, occurredAt, script, exception).
-						// See the equivalent block in ExecuteCommandWithWriteLock for rationale.
-						Logger.Error(
-							$"Script execution failed at write-time (async path). EntryId={nextEntryId}, OccurredAt={now:O}, Script:\n{formatedScriptForDairy}",
-							executionException);
-					}
-					string argumentValues;
-					switch (entry)
-					{
-						case JournalEntry.IsScript:
-							if (!String.IsNullOrWhiteSpace(formatedScriptForDairy))
-							{
-								await dairy.WriteScriptEntryAsync(nextEntryId, formatedScriptForDairy, now, program.LastExposeData);
-							}
-							// B.2 ext: publish into the last-executed-script sliding
-							// window (parallel to the sync ExecuteCommandWithWriteLock
-							// branch).
-							PublishLastExecutedScript(nextEntryId, program);
-							break;
-
-						case JournalEntry.IsExistingAction:
-							argumentValues = parameters.ArgumentsAsString(this.DatabaseType);
-							var actionId = commandCacheEntry.Id;
-							await dairy.WriteInvocationEntryAsync(actionId, nextEntryId, now, argumentValues, program.LastExposeData);
-							break;
-
-						case JournalEntry.IsNewAction:
-							if (actionCommands == null) throw new LanguageException("commandsCache is null");
-							actionId = commandCacheEntry.Id;
-							argumentValues = parameters.ArgumentsAsString(this.DatabaseType);
-							// Phase 4 cutover: emit Define + first Invocation as TWO
-							// journal rows atomically (see ExecuteCommandWithWriteLock
-							// for the canonical-sentence composition rationale).
-							string defineText = DefineActionStatement.ComposeJournalText(
-								actionId,
-								parameters.UserParametersAsCanonicalText(),
-								program.ConvertToString(this.DatabaseType));
-							await dairy.WriteDefineWithFirstInvocationAsync(
-								actionId,
-								defineText,
-								defineEntryIdForCutover,
-								nextEntryId,
-								now,
-								argumentValues,
-								program.LastExposeData);
-							break;
-						default:
-							throw new LanguageException($"The dairy entry is not valid: {entry}");
-					}
+					// Post-commit fan-out outside the exclusive section (see the sync PerformCmd).
+					dairy?.DrainPendingRecordNotifications();
 				}
 
 				// Plan 5 of the Tell primitive roadmap: drain envelopes that
@@ -2926,14 +3925,17 @@ namespace Puppeteer.EventSourcing
 				// commands and the journal sentence is durable before delivery is
 				// attempted. Transport failures do not roll back the journal: the
 				// sentence "tell sent" is factual; delivery is the transport's problem.
-				if (!executionError && symbolTable.PendingTellCount > 0)
+				//
+				// This is the drain as it should read: the await yields the thread instead
+				// of parking it. The actor's synchronous island is the INSIDE of the
+				// assembled verb — the author's domain code — and it ended before this
+				// point. See the sync PerformCmd drain, which has to block only because
+				// that entry point returns a string rather than a Task.
+				if (symbolTable.PendingTellCount > 0)
 				{
 					ITransport transportSnapshot = Transport;
 					while (symbolTable.TryDequeuePendingTell(out TellEnvelope envelope))
 					{
-						// Shadow isolation (S1): cross-actor Tells are dropped — see
-						// the equivalent comment in the sync PerformCmd drain.
-						if (IsShadow) continue;
 						if (transportSnapshot != null)
 						{
 							await transportSnapshot.SendAsync(envelope);
@@ -2941,21 +3943,15 @@ namespace Puppeteer.EventSourcing
 					}
 				}
 
-				if (executionError) throw executionException;
-
-				// B.1c: free the resolved AST of the compiled Action post-execute
-				// + journal (async mirror of ExecuteCommandWithWriteLock). Action
-				// entries only — IsScript Programs feed the lastExecutedScript
-				// matching window and must keep their AST. _block serializes
-				// writers, so the mutation is race-free.
-				if (entry == JournalEntry.IsNewAction || entry == JournalEntry.IsExistingAction)
-				{
-					program.ReleaseStatements(this.DatabaseType);
-				}
+				// Attention mechanism: async mirror of the sync post-commit drain.
+				DrainPendingArmings();
 			}
 			catch (Exception e)
 			{
 				Debug.WriteLine($"PerformCmd {DateTime.Now} errorType:{e.GetType()} errorDescri:{e.Message} script:{script}");
+				// The write lock is already released here, so the observers do not run
+				// inside the exclusive section.
+				RaiseMisfire(capturedMisfire, e);
 				throw;
 			}
 			finally
@@ -2977,8 +3973,7 @@ namespace Puppeteer.EventSourcing
 		// SetReadOnlyMode(true) protects the SymbolTable against accidental writes.
 		//
 		// Cache: cachedQueries (ConcurrentDictionary) — shared with PerformChk and PerformEmit.
-		// - With user parameters: compiled mode, IS cached.
-		// - Without user parameters: interpreted mode, NOT cached.
+		// Which texts are compiled and cached is decided by CachesByText.
 		//
 		// Note on needsToSolveReferences on cache hit:
 		// In production (CompiledModePolicy=Automatic) a cached Program always has
@@ -2988,6 +3983,42 @@ namespace Puppeteer.EventSourcing
 		// needsToSolveReferences is true on cache hit ONLY with AlwaysInterpreted (unit tests).
 		internal string PerformQry(string script, Parameters parameters)
 		{
+			return PerformQry(script, parameters, isActionInterface: false, capture: null);
+		}
+
+		// Whether a read-only program (query, check) is compiled and cached under its text.
+		// The cache is keyed by text, so it is bounded only when the text is a stable shape:
+		// it binds parameters, it is the internal parameterless entry (EMPTY_PARAMETERS), or
+		// it came through the Action interface, whose values always travel as parameters and
+		// never in the text, whatever its arity. The remaining case is a script-interface text
+		// without parameters: that interface concatenates values into the text, so every
+		// distinct value is a distinct text; it runs interpreted and is not cached.
+		// Classifying an Action-interface text by its parameter count left a parameterless
+		// one uncached: every call re-parsed it and, under a compiled policy, rebuilt its
+		// lambda.
+		private static bool CachesByText(Parameters parameters, bool isActionInterface)
+		{
+			ArgumentNullException.ThrowIfNull(parameters);
+			return isActionInterface || parameters == EMPTY_PARAMETERS || parameters.HasAnyParameter();
+		}
+
+		// The Action interface (ActorV2): see CachesByText.
+		internal string PerformActionQry(string script, Parameters parameters)
+		{
+			return PerformQry(script, parameters, isActionInterface: true, capture: null);
+		}
+
+		// Same Action-interface query, with its document copied into the caller's rented
+		// buffer while the read lock is held, instead of returned as a string.
+		internal void PerformActionQryInto(string script, Parameters parameters, RentedOutput capture)
+		{
+			ArgumentNullException.ThrowIfNull(capture);
+			PerformQry(script, parameters, isActionInterface: true, capture);
+		}
+
+		private string PerformQry(string script, Parameters parameters, bool isActionInterface, RentedOutput capture)
+		{
+			ArgumentNullException.ThrowIfNull(script);
 			if (script.Length > Lexer.MAX_LEXEME_SIZE) throw new LanguageException("Script exceeds the maximun length");
 			if (parameters == null) throw new LanguageException("Can not send null parameters");
 
@@ -3003,7 +4034,7 @@ namespace Puppeteer.EventSourcing
 
 			if (!cachedQueries.TryGetValue(script, out Program program))
 			{
-				// CACHE MISS: parse with isQuery:true (blocks expose and global variable declaration).
+				// CACHE MISS: parse with isQuery:true (blocks global variable declaration).
 				Parser parser = ParsersPool.Rent();
 
 				parser.SetSource(script);
@@ -3013,7 +4044,7 @@ namespace Puppeteer.EventSourcing
 
 				program.SetContextInfo();
 
-				if (parameters == EMPTY_PARAMETERS || parameters.HasAnyParameter())
+				if (CachesByText(parameters, isActionInterface))
 				{
 					program.AdjustCompilationMode(useInterpretedMode: false, this.CompiledModePolicy);
 					cachedQueries.TryAdd(script, program);
@@ -3045,24 +4076,17 @@ namespace Puppeteer.EventSourcing
 				parameters.SetNow(nowForQry);
 			}
 
-			program.LoadArguments(parameters);
-			if (needsToSolveReferences) program.SolveReferences(parameters, withStaticValidation: true);
-			if (needsToSolveParameters) program.SolveParameters(parameters);
-
-			commandLineError = "";
-
-			rwLock.EnterReadLock();
+			EnterReadLockToServe();
 
 			symbolTable.SetReadOnlyMode(true);
 
 			try
 			{
-				result = Perform(program, parameters);
+				result = BindAndPerform(program, parameters, needsToSolveReferences, needsToSolveParameters, capture);
 			}
 			catch (Exception e)
 			{
 				Debug.WriteLine($"PerformCmd {DateTime.Now} errorType:{e.GetType()} errorDescri:{e.Message} script:{script}");
-				commandLineError = program.GetCommandErrorLine();
 				throw;
 			}
 			finally
@@ -3083,7 +4107,7 @@ namespace Puppeteer.EventSourcing
 		// Does NOT persist to the journal — the Reaction's checkpoint tracks the execution.
 		// Concurrency: READ LOCK — same semantics as PerformQry.
 		// SetReadOnlyMode(true) protects the SymbolTable against accidental writes.
-		// Parser: isQuery:true — blocks expose (which would persist to the journal) and global variable declaration.
+		// Parser: isQuery:true — blocks global variable declaration.
 		// Cache: cachedQueries — compiled and cached with the same rules as PerformQry.
 		// Returns void (not string) because the result is an external side effect, not a return value.
 		// Emit against the actor's DEFAULT push destination. Kept for every caller that
@@ -3113,7 +4137,7 @@ namespace Puppeteer.EventSourcing
 
 			if (!cachedQueries.TryGetValue(script, out Program program))
 			{
-				// CACHE MISS: parse with isQuery:true (blocks expose and global variable declaration).
+				// CACHE MISS: parse with isQuery:true (blocks global variable declaration).
 				Parser parser = ParsersPool.Rent();
 
 				parser.SetSource(script);
@@ -3152,12 +4176,6 @@ namespace Puppeteer.EventSourcing
 				parameters.SetNow(nowForEmit);
 			}
 
-			program.LoadArguments(parameters);
-			if (needsToSolveReferences) program.SolveReferences(parameters, withStaticValidation: true);
-			if (needsToSolveParameters) program.SolveParameters(parameters);
-
-			commandLineError = "";
-
 			// Push channel (Paper 9 / OutputTarget): when a sink is configured we
 			// CAPTURE the projection that PerformEmit would otherwise discard, using
 			// the push formatter (TOON by default) installed for this emit only — the
@@ -3170,7 +4188,7 @@ namespace Puppeteer.EventSourcing
 			// and null is returned.
 			string emittedDocument = null;
 
-			rwLock.EnterReadLock();
+			EnterReadLockToServe();
 
 			symbolTable.SetReadOnlyMode(true);
 
@@ -3180,18 +4198,17 @@ namespace Puppeteer.EventSourcing
 				{
 					using (FormatterContext.Push(formatForThisEmit))
 					{
-						emittedDocument = Perform(program, parameters);
+						emittedDocument = BindAndPerform(program, parameters, needsToSolveReferences, needsToSolveParameters, capture: null);
 					}
 				}
 				else
 				{
-					Perform(program, parameters);
+					BindAndPerform(program, parameters, needsToSolveReferences, needsToSolveParameters, capture: null);
 				}
 			}
 			catch (Exception e)
 			{
 				Debug.WriteLine($"PerformEmit {DateTime.Now} errorType:{e.GetType()} errorDescri:{e.Message} script:{script}");
-				commandLineError = program.GetCommandErrorLine();
 				throw;
 			}
 			finally
@@ -3235,6 +4252,11 @@ namespace Puppeteer.EventSourcing
 		// message does not skip the command.
 		internal string PerformChk(string script, Parameters parameters, out bool blocked)
 		{
+			return PerformChk(script, parameters, isActionInterface: false, out blocked);
+		}
+
+		private string PerformChk(string script, Parameters parameters, bool isActionInterface, out bool blocked)
+		{
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(script);
 			ArgumentNullException.ThrowIfNull(parameters);
 			if (script.Length > Lexer.MAX_LEXEME_SIZE) throw new LanguageException("Script exceeds the maximun length");
@@ -3252,14 +4274,11 @@ namespace Puppeteer.EventSourcing
 			if (!cachedQueries.TryGetValue(script, out Program program))
 			{
 				// CACHE MISS: parse with isCheck:true (produces a Program for ExecuteCheck).
-				Parser parser = ParsersPool.Rent();
-				parser.SetSource(script);
-				program = parser.Parse(isQuery: false, isCheck: true);
-				ParsersPool.Return(parser);
+				program = ParseCheck(script);
 
 				program.SetContextInfo();
 
-				if (parameters == EMPTY_PARAMETERS || parameters.HasAnyParameter())
+				if (CachesByText(parameters, isActionInterface))
 				{
 					program.AdjustCompilationMode(useInterpretedMode: false, this.CompiledModePolicy);
 					cachedQueries.TryAdd(script, program);
@@ -3287,27 +4306,34 @@ namespace Puppeteer.EventSourcing
 				parameters.SetNow(nowForChk);
 			}
 
-			program.LoadArguments(parameters);
-			if (needsToSolveReferences) program.SolveReferences(parameters, withStaticValidation: true);
-			if (needsToSolveParameters) program.SolveParameters(parameters);
-
-			rwLock.EnterReadLock();
+			EnterReadLockToServe();
 
 			symbolTable.SetReadOnlyMode(true);
 
 			try
 			{
-				result = program.ExecuteCheck(parameters);
-				// Read the blocking flag immediately after execution, still under the
-				// read lock — same pattern as dateOfLastActivity below.
-				blocked = program.LastCheckBlocked;
+				// The arguments are bound under the read lock: the write-lock re-check of
+				// PerformCheckThenCmd binds the same cached Program, and binding outside the
+				// lock could rebind it while that re-check ran. A Program that is not compiled
+				// keeps its bound arguments on the instance, so concurrent readers of that same
+				// Program take turns; a compiled one takes its arguments per call.
+				if (program.IsCompiledMode)
+				{
+					result = BindAndExecuteCheck(program, parameters, needsToSolveReferences, needsToSolveParameters, out blocked);
+				}
+				else
+				{
+					lock (program)
+					{
+						result = BindAndExecuteCheck(program, parameters, needsToSolveReferences, needsToSolveParameters, out blocked);
+					}
+				}
 
 				dateOfLastActivity = program.Now;
 
 			}
 			catch (Exception e)
 			{
-				commandLineError = program.GetCommandErrorLine();
 				Debug.WriteLine($"PerformChk {program.Now} errorType:{e.GetType()} errorDescri:{e.Message} script:{script}");
 				throw;
 			}
@@ -3324,6 +4350,66 @@ namespace Puppeteer.EventSourcing
 			return result;
 		}
 
+		// Parsing a check reads the symbol table: an assignment to a global of the subject is
+		// refused at parse (Parser.RequireNoGlobalAssignment). The read lock keeps a command
+		// from adding a global while that lookup runs; both callers reach here holding no lock.
+		private Program ParseCheck(string script)
+		{
+			ArgumentNullException.ThrowIfNullOrWhiteSpace(script);
+
+			Parser parser = ParsersPool.Rent();
+			parser.SetSource(script);
+			Program program;
+			EnterReadLockToServe();
+			try
+			{
+				program = parser.Parse(isQuery: false, isCheck: true);
+			}
+			finally
+			{
+				rwLock.ExitReadLock();
+			}
+			ParsersPool.Return(parser);
+			return program;
+		}
+
+		private static string BindAndExecuteCheck(Program program, Parameters parameters, bool needsToSolveReferences, bool needsToSolveParameters, out bool blocked)
+		{
+			ArgumentNullException.ThrowIfNull(program);
+			ArgumentNullException.ThrowIfNull(parameters);
+
+			program.LoadArguments(parameters);
+			program.ValidateDeclarationsAgainstPuppetMemory(parameters);
+			if (needsToSolveReferences) program.SolveReferences(parameters, withStaticValidation: true);
+			if (needsToSolveParameters) program.SolveParameters(parameters);
+			return program.ExecuteCheck(parameters, out blocked);
+		}
+
+		// Queries and emits bind their arguments the way PerformChk does, under the read lock:
+		// the Program is cached per text and shared by every concurrent reader of that text. A
+		// Program that is not compiled binds the arguments on the instance and clears them when
+		// it finishes, so its readers take turns; a compiled one takes its arguments per call.
+		private string BindAndPerform(Program program, Parameters parameters, bool needsToSolveReferences, bool needsToSolveParameters, RentedOutput capture)
+		{
+			ArgumentNullException.ThrowIfNull(program);
+			ArgumentNullException.ThrowIfNull(parameters);
+
+			if (program.IsCompiledMode) return BindAndPerformOnce(program, parameters, needsToSolveReferences, needsToSolveParameters, capture);
+			lock (program)
+			{
+				return BindAndPerformOnce(program, parameters, needsToSolveReferences, needsToSolveParameters, capture);
+			}
+		}
+
+		private string BindAndPerformOnce(Program program, Parameters parameters, bool needsToSolveReferences, bool needsToSolveParameters, RentedOutput capture)
+		{
+			program.LoadArguments(parameters);
+			program.ValidateDeclarationsAgainstPuppetMemory(parameters);
+			if (needsToSolveReferences) program.SolveReferences(parameters, withStaticValidation: true);
+			if (needsToSolveParameters) program.SolveParameters(parameters);
+			return capture == null ? Perform(program, parameters) : PerformCapturing(program, parameters, capture);
+		}
+
 		// PerformCheckThenCmd: executes a check without blocking (via PerformChk with a read lock),
 		// and if it passes, takes the write lock and re-executes the check + source atomically.
 		//
@@ -3333,8 +4419,9 @@ namespace Puppeteer.EventSourcing
 		//    (another writer may have changed the state between phase 1 and phase 2).
 		//    If the check passes, executes the source (ExecuteCommandWithWriteLock) which persists to the journal.
 		//
-		// Concurrency: WRITE LOCK for phase 2. Uses _reusableCommandPrepared.
-		// Cache: scriptForCmd in actionCommands (via PrepareCommandProgram), scriptForChk in cachedQueries.
+		// Concurrency: WRITE LOCK for phase 2. The command is prepared and the check Program
+		// resolved before it; only admission (AdmitCommand), the re-check and the command run under it.
+		// Cache: scriptForCmd in actionCommands (via PrepareCommand), scriptForChk in cachedQueries.
 		//
 		// Note on the check cache hit (scriptForChk):
 		// It only assigns needsToSolveParametersChk (not needsToSolveReferencesChk).
@@ -3344,8 +4431,22 @@ namespace Puppeteer.EventSourcing
 			return PerformCheckThenCmd(scriptForChk, scriptForCmd, parameters, DateTime.Now);
 		}
 
+		// The Action interface (ActorV2): see PerformActionCmd.
+		// journaledEntryId: the entry the command journaled, 0 when the check refused it (and
+		// nothing was journaled).
+		internal string PerformCheckThenActionCmd(string scriptForChk, string scriptForCmd, Parameters parameters, out long journaledEntryId)
+		{
+			return PerformCheckThenCmd(scriptForChk, scriptForCmd, parameters, DateTime.Now, isActionInterface: true, out journaledEntryId);
+		}
+
 		internal string PerformCheckThenCmd(string scriptForChk, string scriptForCmd, Parameters parameters, DateTime now)
 		{
+			return PerformCheckThenCmd(scriptForChk, scriptForCmd, parameters, now, isActionInterface: false, out _);
+		}
+
+		private string PerformCheckThenCmd(string scriptForChk, string scriptForCmd, Parameters parameters, DateTime now, bool isActionInterface, out long journaledEntryId)
+		{
+			journaledEntryId = 0;
 			if (String.IsNullOrEmpty(scriptForChk)) throw new ArgumentNullException(nameof(scriptForChk));
 			if (String.IsNullOrEmpty(scriptForCmd)) throw new ArgumentNullException(nameof(scriptForCmd));
 			if (parameters == null) throw new ArgumentNullException(nameof(parameters));
@@ -3362,14 +4463,17 @@ namespace Puppeteer.EventSourcing
 			// script executes TWICE (ReadLock pre-check, WriteLock re-check) and the author is
 			// unaware of that, so every parameter it dirties is restored to this original
 			// before the WriteLock re-check — each guard evaluates from clean caller inputs.
-			// (The command, after the re-check, deliberately does NOT reset: it inherits the
-			// re-check's parameter state, reusing whatever the check computed.)
+			// The command is restored too (see the restore before ExecuteCommandWithWriteLock).
 			parameters.SnapshotOriginals();
+
+			// Prepared from the caller's values, outside any lock: those are exactly the values
+			// the command receives, because the check never passes values to it.
+			JournalArguments journalArguments = PrepareJournalArguments(parameters);
 
 			// Phase 1: check without blocking (read lock). If it CONDITIONS the command
 			// (emitted an Error/Warning), the write lock is not taken. An advisory
 			// Information message does not condition the command.
-			var chkResult = PerformChk(scriptForChk, parameters, out bool chkBlocked);
+			var chkResult = PerformChk(scriptForChk, parameters, isActionInterface, out bool chkBlocked);
 			if (chkBlocked)
 			{
 				return chkResult;
@@ -3377,32 +4481,32 @@ namespace Puppeteer.EventSourcing
 
 			// Phase 2: re-check + command under the write lock.
 			string result = null;
+			// Captured inside the exclusive section, dispatched outside it (see
+			// TryCaptureMisfire / RaiseMisfire).
+			Misfire capturedMisfire = null;
 			Program programChk;
 			bool needsToSolveParametersChk = false;
 			bool needsToSolveReferencesChk = false;
 
 			try
 			{
-				commandLineError = "";
 				runningScript = scriptForCmd;
 
 				// Phase 4.5 Playbill refactor: ip/user no longer travel as script parameters.
 				string Ip = "";
 				string User = "";
 
-				PrepareCommandProgram(scriptForCmd, parameters, _reusableCommandPrepared);
+				// Prepared before the write lock, admitted under it (see PrepareCommand).
+				CommandPrepared command = PrepareCommand(scriptForCmd, parameters, isActionInterface);
 
 				if (!cachedQueries.TryGetValue(scriptForChk, out programChk))
 				{
 					// CACHE MISS of the check script: parse with isCheck:true.
-					Parser parserChk = ParsersPool.Rent();
-					parserChk.SetSource(scriptForChk);
-					programChk = parserChk.Parse(isQuery: false, isCheck: true);
-					ParsersPool.Return(parserChk);
+					programChk = ParseCheck(scriptForChk);
 
 					programChk.SetContextInfo();
 
-					if (parameters == EMPTY_PARAMETERS || parameters.HasAnyParameter())
+					if (CachesByText(parameters, isActionInterface))
 					{
 						programChk.AdjustCompilationMode(useInterpretedMode: false, this.CompiledModePolicy);
 						cachedQueries.TryAdd(scriptForChk, programChk);
@@ -3412,32 +4516,38 @@ namespace Puppeteer.EventSourcing
 						programChk.AdjustCompilationMode(useInterpretedMode: true, this.CompiledModePolicy);
 					}
 					// Cache miss: resolve the full structure
-					needsToSolveReferencesChk = !programChk.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
+					needsToSolveReferencesChk = RunsInterpreted(programChk);
 				}
 				else
 				{
 					// CACHE HIT: only rebind parameters. See documentation in PerformChk.
-					needsToSolveParametersChk = !programChk.IsCompiledMode || this.CompiledModePolicy == CompilationModePolicy.AlwaysInterpreted;
+					needsToSolveParametersChk = RunsInterpreted(programChk);
 				}
 
 				// Now is a SYSTEM parameter injected by the framework (V1 and V2),
 				// excluded from the journal signature/args (Parameters.IsSystemNow). It is injected
-				// AFTER PrepareCommandProgram so as not to alter the IsScript/
+				// AFTER PrepareCommand so as not to alter the IsScript/
 				// IsNewAction decision (which must observe only the user parameters).
 				// Lever 1: only if the command OR the check reference @Now (the injection was
 				// moved here, after resolving programChk, to be able to consult both programs);
 				// the same Parameters feeds the re-check (ExecuteCheck) and the command, so
 				// a single set suffices. Lever 3: typed SetNow.
 				if (parameters != EMPTY_PARAMETERS &&
-					(_reusableCommandPrepared.Program.ReferencesNow || programChk.ReferencesNow))
+					(command.Program.ReferencesNow || programChk.ReferencesNow))
 				{
 					parameters.SetNow(now);
 				}
 
-				rwLock.EnterWriteLock();
+				long lockMark = StartWriteLockPhaseMark();
+				EnterWriteLockToServe();
+				MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Wait, ref lockMark);
+				long holdMark = lockMark;
 
 				try
 				{
+					command = AdmitCommand(command, parameters);
+					MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Admit, ref lockMark);
+
 					// Undo any parameter the ReadLock pre-check dirtied, so the WriteLock
 					// re-check starts from the caller's original inputs. LoadArguments then
 					// evaluates Eval params ONCE here (command-time, under the write lock);
@@ -3445,6 +4555,7 @@ namespace Puppeteer.EventSourcing
 					// with recomputeEvalParameters:false below).
 					parameters.RestoreOriginals();
 					programChk.LoadArguments(parameters);
+					programChk.ValidateDeclarationsAgainstPuppetMemory(parameters);
 					if (needsToSolveReferencesChk) programChk.SolveReferences(parameters, withStaticValidation: true);
 					if (needsToSolveParametersChk) programChk.SolveParameters(parameters);
 
@@ -3453,8 +4564,8 @@ namespace Puppeteer.EventSourcing
 					try
 					{
 						// Re-check under the write lock: verify the state has not changed since phase 1
-						chkResult = programChk.ExecuteCheck(parameters);
-						if (programChk.LastCheckBlocked)
+						chkResult = programChk.ExecuteCheck(parameters, out bool blockedUnderWriteLock);
+						if (blockedUnderWriteLock)
 						{
 							return chkResult;
 						}
@@ -3463,22 +4574,54 @@ namespace Puppeteer.EventSourcing
 					{
 						symbolTable.SetReadOnlyMode(false);
 					}
+					MarkWriteLockPhase(LabInstrumentation.WriteLockPhase.Recheck, ref lockMark);
 
-					// No reset before the command: it inherits the parameter state the
-					// re-check left, reusing whatever the check computed. Eval params were
-					// already evaluated above (command-time), so the command must not recompute them.
-					result = ExecuteCommandWithWriteLock(_reusableCommandPrepared, parameters, now, Ip, User, recomputeEvalParameters: false);
+					// The check is a GUARD: it decides whether the command runs, it never hands
+					// values to it. Only the command is journaled, so whatever the check wrote into
+					// an In, InOut or Out parameter is a side effect the replay cannot reproduce: a
+					// command that consumed it ran live with an input its journal row does not
+					// hold, and its replay diverged. So every parameter is restored to the caller's
+					// value before the command, and the command's inputs are exactly the journaled
+					// ones.
+					//
+					// A value that is expensive to compute and needed by both the check and the
+					// command belongs in an Eval parameter: it is evaluated once under this write
+					// lock (the re-check above), RestoreOriginals leaves it untouched, the command
+					// reuses it (recomputeEvalParameters:false) and the journal captures it, so
+					// the replay neither diverges nor recomputes it.
+					parameters.RestoreOriginals();
+					long entryIdBeforeEnact = this.EntryId;
+					try
+					{
+						result = ExecuteCommandWithWriteLock(command, parameters, journalArguments, now, Ip, User, out journaledEntryId, recomputeEvalParameters: false);
+					}
+					catch (Exception enactException)
+					{
+						TryCaptureMisfire(entryIdBeforeEnact, now, enactException, command.Program, out capturedMisfire);
+						throw;
+					}
 				}
 				finally
 				{
+					EndWriteLockHold(holdMark);
 					rwLock.ExitWriteLock();
 					// Post-commit fan-out outside the exclusive section (see PerformCmd).
 					dairy?.DrainPendingRecordNotifications();
 				}
+
+				// The command half is a command, so it speaks and arms exactly as PerformCmd
+				// does, past the same commit and outside the same lock. A check that refused
+				// returned above, before the command ran, so a refusal says nothing.
+				HandOverPendingTells();
+				DrainPendingArmings();
 			}
 			catch (Exception e)
 			{
 				Debug.WriteLine($"PerformCheckThenCmd {DateTime.Now} errorType:{e.GetType()} errorDescri:{e.Message} scriptForChk:{scriptForChk} scriptForCmd:{scriptForCmd}");
+				// Released by the inner finally above, so observers stay out of the
+				// exclusive section. A check that BLOCKED never gets here, and a check
+				// that THREW never reserved an entry, so neither produces a verdict.
+				RaiseMisfire(capturedMisfire, e);
 				throw;
 			}
 
@@ -3491,39 +4634,76 @@ namespace Puppeteer.EventSourcing
 
 		internal string Perform(Program program, Parameters parameters)
 		{
+			return PerformCapturing(program, parameters, capture: null);
+		}
+
+		private string PerformCapturing(Program program, Parameters parameters, RentedOutput capture)
+		{
 			ArgumentNullException.ThrowIfNull(program);
+
+			// Attention mechanism: an activation carries its commitment and attempt number
+			// in its arguments. One hook here covers every replay path (sequential,
+			// pipelined, follower), all of which perform through this method, and the live
+			// activation, which the wake handler gates; the entry id is already assigned on
+			// both. It is noted before the body runs, so an activation that misfires is
+			// still a member of its commitment.
+			if ((symbolTable.RecoveringState || symbolTable.AttentionActivationInProgress)
+				&& parameters != null
+				&& parameters.ContainsParameter(AttentionParameters.ArmedEntryId)
+				&& parameters.ContainsParameter(AttentionParameters.Attempt))
+			{
+				NoteActivation(program.EntryId, parameters);
+			}
 
 			string result;
 
-			switch (this.CompiledModePolicy)
+			// Every act, live or replayed, runs here, so this is where a failed act takes
+			// back what it said (see SymbolTable.RetractActUtterances).
+			symbolTable.BeginActUtterances();
+			try
 			{
-				case CompilationModePolicy.Automatic:
-					if (program.IsCompiledMode)
-					{
-						result = program.ExecuteExpression(parameters);
-					}
-					else
-					{
-						result = program.Execute();
-					}
-					break;
-				case CompilationModePolicy.AlwaysCompiled:
-					// A program carrying a construct with no compiled lowering
-					// (`tell`/`expose`) is forced interpreted by AdjustCompilationMode
-					// even under AlwaysCompiled; honor that here instead of routing it
-					// through ExecuteExpression, which would drop the expose side-channel.
-					result = program.IsCompiledMode ? program.ExecuteExpression(parameters) : program.Execute();
-					break;
-				case CompilationModePolicy.AlwaysInterpreted:
-					result = program.Execute();
-					break;
-				default:
-					throw new LanguageException("Unknown compilation mode");
+				switch (this.CompiledModePolicy)
+				{
+					case CompilationModePolicy.Automatic:
+						result = program.IsCompiledMode ? ExecuteCompiled(program, parameters, capture) : ExecuteInterpreted(program, capture);
+						break;
+					case CompilationModePolicy.AlwaysCompiled:
+						// A program carrying a construct with no compiled lowering
+						// (`tell`/`remember`) is forced interpreted by AdjustCompilationMode
+						// even under AlwaysCompiled; honor that here instead of routing it
+						// through ExecuteExpression, which has no lowering for it.
+						result = program.IsCompiledMode ? ExecuteCompiled(program, parameters, capture) : ExecuteInterpreted(program, capture);
+						break;
+					case CompilationModePolicy.AlwaysInterpreted:
+						result = ExecuteInterpreted(program, capture);
+						break;
+					default:
+						throw new LanguageException("Unknown compilation mode");
+				}
+			}
+			catch
+			{
+				symbolTable.RetractActUtterances(program.EntryId);
+				throw;
 			}
 
 			dateOfLastActivity = DateTime.Now;
 
 			return result;
+		}
+
+		private static string ExecuteCompiled(Program program, Parameters parameters, RentedOutput capture)
+		{
+			if (capture == null) return program.ExecuteExpression(parameters);
+			program.ExecuteExpressionInto(parameters, capture);
+			return string.Empty;
+		}
+
+		private static string ExecuteInterpreted(Program program, RentedOutput capture)
+		{
+			if (capture == null) return program.Execute();
+			program.ExecuteInto(capture);
+			return string.Empty;
 		}
 
 		internal string ComandForDairy(String script, string ip, string user)
@@ -3575,6 +4755,17 @@ namespace Puppeteer.EventSourcing
 		private volatile bool fenced = false;
 		private volatile bool catchUpFailed = false;
 
+		// Why a replay stopped -- primary rehydration or red-black catch-up alike. A
+		// latch: the first reason wins and is never cleared, because a replay that
+		// contradicted the record is never resumed on the same version.
+		private volatile ReplaySuspension replaySuspension;
+
+		internal bool TryGetReplaySuspension(out ReplaySuspension suspension)
+		{
+			suspension = replaySuspension;
+			return suspension != null;
+		}
+
 		private volatile ActorTransitions currentTransition;
 
 		// A follower that joins for a red-black handover is REHYDRATED (transition
@@ -3582,9 +4773,19 @@ namespace Puppeteer.EventSourcing
 		// alone therefore cannot mean "ready": while fenced, the rehydration transition
 		// stays Recovered for the whole catch-up window, so gating IsAlive only on the
 		// transition would report a fenced replica as alive. This gate is the single
-		// source of truth for readiness across every hosting layer (StageHook,
+		// source of truth for readiness across every hosting layer (StageManagerHook,
 		// Performance): set on Start(asFollower:true), cleared on the handover.
-		internal bool Fenced { get => fenced; set => fenced = value; }
+		internal bool Fenced
+		{
+			get => fenced;
+			set
+			{
+				// Raising the fence opens the window the replay ledger speaks for: every
+				// entry replayed from here on is one whose verdict may still arrive.
+				if (value && !fenced) fencedFromEntryId = this.EntryId + 1;
+				fenced = value;
+			}
+		}
 
 		// Latched when a red-black catch-up cannot re-apply a journaled ActorV2 Action
 		// (see ReplayPendingEventsForRedBlack). A suspended catch-up must never be
@@ -3598,9 +4799,39 @@ namespace Puppeteer.EventSourcing
 								&& (currentTransition == ActorTransitions.Alive
 								|| currentTransition == ActorTransitions.Recovered);
 
+		// Red-black is a TOPOLOGY: two nodes over one journal, and a handover between them.
+		// Every piece of it needs a thread that is not the caller's -- the loop that replays
+		// the tail while the primary keeps writing, and the producer that feeds that replay
+		// while a consumer applies it. A runtime with no worker threads has none to give, and
+		// without this refusal the failure is not an error but a STALL: the task is queued to
+		// a scheduler that will never run it, while the caller blocks waiting for its result.
+		//
+		// It is refused rather than drained in sequence, which is what rehydration does in the
+		// same situation. The difference is not technical, it is what the thing IS: rehydration
+		// has to work everywhere, because an actor cannot start without it. A handover does
+		// not -- a host that cannot be given a second thread is a single node, and a handover
+		// between one node and itself is not something to make work slowly. It is something to
+		// say does not apply.
+		//
+		// The capability is a parameter so the decision can be driven both ways from a test
+		// without pretending the host is something it is not.
+		internal static void RefuseRedBlackWithoutWorkerThreads(bool hasNoWorkerThreads, string act)
+		{
+			if (!hasNoWorkerThreads) return;
+
+			throw new LanguageException(
+				$"{act} is part of the red-black handover, and this runtime has no worker threads to run it with. " +
+				"The handover replays the primary's tail on a thread of its own while the caller waits for it, so " +
+				"here it would not fail -- it would stall, queued behind a thread that never arrives. A host with " +
+				"one thread is a single node: rehydrate it as the primary instead of standing it up as a follower " +
+				"to be promoted.");
+		}
+
 		// Take control and run the last commands if there are any
 		internal string LockWhileNotSyncronized()
 		{
+			RefuseRedBlackWithoutWorkerThreads(HasNoWorkerThreads, "Taking control of a fenced replica");
+
 			if (RecoveringStatusIsRunning) return $"The follower it's already in {currentTransition} status";
 			if (currentTransition == ActorTransitions.Recovering) return $"Invalid transition from {currentTransition} to {ActorTransitions.Recovering}";
 			if (currentTransition == ActorTransitions.Lock) return $"Invalid transition from {currentTransition} to {ActorTransitions.Recovering}";
@@ -3643,7 +4874,7 @@ namespace Puppeteer.EventSourcing
 
 						// Brief per-batch write lock: held only while applying the replayed
 						// tail, released before the inter-batch sleep so reads flow in the gap.
-						try { rwLock.EnterWriteLock(); }
+						try { EnterWriteLockToServe(); }
 						catch (Exception ex)
 						{
 							if (!signaledEntered) { enteredLock.SetException(ex); signaledEntered = true; }
@@ -3689,8 +4920,7 @@ namespace Puppeteer.EventSourcing
 					if (!catchUpFailed)
 					{
 						catchUpFailed = true;
-						Logger.Error("Red-black suspended during catch-up before reaching the leader.", catchUpEx);
-						Console.WriteLine("Red-black suspended during catch-up: " + catchUpEx.Message);
+						LatchReplaySuspension(RecordNotReapplied(catchUpEx), catchUpEx);
 					}
 				}
 				finally
@@ -3706,6 +4936,71 @@ namespace Puppeteer.EventSourcing
 			return "Recovering status is running";
 		}
 
+		// The envelope crosses the actor's edge here and stops being the puppet's
+		// business. Two things follow, and both are the transport's contract, not a
+		// convenience: the handover does not wait for delivery, and a delivery failure
+		// never fails the command. The sentence that says the actor spoke is already
+		// durable and is factual on its own — whether it arrived is a later fact, and
+		// ITransport owns it (retry, timeout, dead letter, backoff, and
+		// RegisterFailureHandler, through which the transport reports what it could not
+		// deliver). Turning a transport fault into a failed command would also be a lie
+		// about an entry that is already committed.
+		//
+		// Not waiting is also what makes a tell work where there are no worker threads.
+		// Blocking the only thread on a delivery that yields to the host loop is a
+		// deadlock by construction — the thread that would complete it is the one being
+		// parked. Handing over and returning lets the continuation run when control
+		// reaches the loop, on that same single thread. The fault is observed either way
+		// so a faulted Task is never left unobserved.
+		private void HandOverPendingTells()
+		{
+			if (symbolTable.PendingTellCount == 0) return;
+
+			ITransport transportSnapshot = Transport;
+			while (symbolTable.TryDequeuePendingTell(out TellEnvelope envelope))
+			{
+				if (transportSnapshot != null)
+				{
+					HandOverToTransport(transportSnapshot, envelope);
+				}
+			}
+		}
+
+		private void HandOverToTransport(ITransport transport, TellEnvelope envelope)
+		{
+			try
+			{
+				Task delivery = transport.SendAsync(envelope);
+				if (delivery == null) return;
+				if (delivery.IsCompleted)
+				{
+					if (delivery.IsFaulted) ReportUndeliveredTell(transport, envelope, delivery.Exception);
+					return;
+				}
+				delivery.ContinueWith(
+					faulted => ReportUndeliveredTell(transport, envelope, faulted.Exception),
+					CancellationToken.None,
+					TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+					TaskScheduler.Default);
+			}
+			catch (Exception e)
+			{
+				// A transport that throws before returning its Task. Same verdict: the
+				// command stands, the delivery did not.
+				ReportUndeliveredTell(transport, envelope, e);
+			}
+		}
+
+		// Puppeteer's own trace of a handover that did not cross. The authoritative
+		// channel is the transport's failure handler and, through it, the journal's
+		// non-delivery verdict ("unacknowledged by <Addressee>"); this only makes sure a
+		// fault is never silent and never unobserved.
+		private void ReportUndeliveredTell(ITransport transport, TellEnvelope envelope, Exception failure)
+		{
+			Exception reported = (failure as AggregateException)?.GetBaseException() ?? failure;
+			Debug.WriteLine($"Tell handover failed. actor:{Name} envelope:{envelope.Id} message:{envelope.MessageName} addressee:{envelope.Addressee} transport:{transport?.WitnessName} errorType:{reported?.GetType()} errorDescri:{reported?.Message}");
+		}
+
 		private long ReplayPendingEventsForRedBlack()
 		{
 			// Red-black catch-up is a REPLAY of already-journaled events — exactly like the
@@ -3713,12 +5008,12 @@ namespace Puppeteer.EventSourcing
 			// The catch-up primitive must run under the SAME flag; running it as live
 			// execution is the asymmetry that broke `tell` re-application during the
 			// cutover window: a tell re-applied with RecoveringState=false falls into
-			// TellStatement's LIVE branch (EnsureInReactionAction throws — and a live tell
-			// would even re-dispatch a ghost message) instead of the replay branch that
-			// captures it for takeover re-delivery (RegisterReissueEnvelope). It also keeps
+			// TellStatement's LIVE branch, which re-dispatches a ghost message, instead
+			// of the replay branch that captures it for takeover re-delivery
+			// (RegisterReissueEnvelope). It also keeps
 			// writeNewEntry=false, so catch-up never re-persists an already-journaled entry.
 			// Save/restore so looped/nested calls compose. The domain-facing replay
-			// signals (ItIsThePresent global + ExecutionContext) derive from this flag
+			// signal (ItIsThePresent global) derives from this flag
 			// at its setter — see SymbolTable.RecoveringState.
 			bool priorRecoveringState = symbolTable.RecoveringState;
 			symbolTable.RecoveringState = true;
@@ -3740,6 +5035,10 @@ namespace Puppeteer.EventSourcing
 			// entry, unaffected by the consumer advancing this.EntryId as it drains.
 			long fromEntryId = this.EntryId;
 			BlockingCollection<EventData> localQueue = eventsQueue;
+			Parser parser = ParsersPool.Rent();
+			HashSet<long> heldVerdictIds = CollectHeldVerdictIds();
+			StartDeferringGlobalSignatures();
+			bool deferringGlobalSignatures = true;
 			Task<long> producerTask = Task.Run(() =>
 			{
 				try
@@ -3752,7 +5051,6 @@ namespace Puppeteer.EventSourcing
 				}
 			});
 
-			Parser parser = ParsersPool.Rent();
 			Exception consumerException = null;
 			try
 			{
@@ -3805,6 +5103,7 @@ namespace Puppeteer.EventSourcing
 						// matching comment in the EventSourcingStorage resolver stage.
 						program.SolveParameters(program.Parameters);
 
+					Exception replayFailure = null;
 					try
 					{
 						using (ReplayResolutionScope.Enter())
@@ -3817,31 +5116,60 @@ namespace Puppeteer.EventSourcing
 					}
 					catch (Exception replayEx)
 					{
-						if (eventData is ActionEventData)
+						replayFailure = replayEx;
+					}
+
+					if (eventData is ActionEventData)
+					{
+						// V2 red-black policy. An ActorV2 Action is journaled ONCE, its text is
+						// immutable and it carries no per-invocation outcome, so the outcome of
+						// re-applying it is read against the record (ContradictsTheRecord): a
+						// misfire the primary's plane holds reproduces and is skipped, so the
+						// replayed state matches the primary's; a failure the record does not
+						// account for, a failure other than the recorded one, or a success where
+						// the primary misfired is a change of the domain version between the two
+						// nodes -- exactly what a join is the place to catch. Red-black
+						// rehydration is ordered and single-threaded, so the transient causes of
+						// a live failure do not reproduce and cannot be what is seen here.
+						// Without a plane a failure cannot be classified, and a join with no
+						// oracle suspends rather than promote a state it cannot vouch for.
+						// Suspend = latch the reason, record it loudly, abort so the replica stays
+						// fenced; EntryId is NOT advanced past the offending Action.
+						string faultingLine = replayFailure == null ? string.Empty : program.GetCommandErrorLine();
+						ReplayJudgement judgement = JudgeAgainstTheRecord(eventData.EntryId, eventData.OccurredAt, replayFailure, faultingLine,
+							strictWithoutOracle: true, heldVerdictIds, out ReplaySuspension suspension, out _);
+						if (judgement == ReplayJudgement.Contradiction)
 						{
-							// V2 red-black policy. An ActorV2 Action is journaled ONCE and carries no
-							// per-invocation outcome tag, so on replay there is no way to tell "this
-							// Action already failed on the primary" from "the joining version can no
-							// longer re-apply it". Red-black rehydration is ordered and single-threaded,
-							// so the transient causes of a live failure (infrastructure, races) do NOT
-							// reproduce — a throw here is a DETERMINISTIC logic incompatibility between
-							// the journaled Action and the joining version. Serving on top of it would
-							// diverge from the committed state. Suspend the handover: latch the failure,
-							// record it loudly (Logger for APM/alerting, Console for the operator watching
-							// the rollout), and abort so the replica stays fenced. EntryId is NOT advanced
-							// past the offending Action.
 							catchUpFailed = true;
-							string suspendMessage = $"Red-black suspended at EntryId {eventData.EntryId}: the joining version could not re-apply a journaled Action. Replica stays fenced; resolve the incompatibility before promoting.";
-							Logger.Error(suspendMessage, replayEx);
-							Console.WriteLine(suspendMessage);
-							throw new LanguageException(suspendMessage);
+							throw LatchReplaySuspension(suspension, replayFailure ?? new LanguageException(suspension.Message));
 						}
 
-						// Legacy ScriptEventData: the script row is a self-contained, faithful record
-						// of an ATTEMPTED command; replay must fail the SAME permissive way (logged
-						// and skipped) so the replayed state matches the primary's.
-						Logger.Error($"Red-black replay skipped a failed script at EntryId {eventData.EntryId} (legacy permissive path).", replayEx);
-						Console.WriteLine("Error during red-black replay at EntryId: " + eventData.EntryId);
+						if (replayFailure != null)
+						{
+							// Skipped as the primary skipped it. Nothing is written: a replay states
+							// nothing about a verdict it did not author. The primary's reaches this
+							// plane through the shared store or the replication channel, and an
+							// awaited one is judged when it arrives or at the handover
+							// (ReconcileReplayOutcomes).
+							string account = judgement == ReplayJudgement.AwaitingVerdict
+								? $"Red-black replay observed a failure at EntryId {eventData.EntryId} that the plane does not yet account for; the entry is skipped and the verdict is awaited until the handover."
+								: $"Red-black replay reproduced the recorded misfire at EntryId {eventData.EntryId}; the entry is skipped as the primary skipped it.";
+							Logger.Error(account, replayFailure);
+						}
+					}
+					else
+					{
+						if (fenced) NoteLegacyEntryWhileFenced(eventData.EntryId);
+
+						if (replayFailure != null)
+						{
+							// Legacy ScriptEventData: the script row is a self-contained, faithful record
+							// of an ATTEMPTED command; replay must fail the SAME permissive way (logged
+							// and skipped) so the replayed state matches the primary's. Nothing is
+							// written: see the bulk rehydration path.
+							Logger.Error($"Red-black replay skipped a failed script at EntryId {eventData.EntryId} (legacy permissive path).", replayFailure);
+							Console.WriteLine("Error during red-black replay at EntryId: " + eventData.EntryId);
+						}
 					}
 
 					if (eventData is ScriptEventData)
@@ -3878,11 +5206,15 @@ namespace Puppeteer.EventSourcing
 
 				if (consumerException != null) throw consumerException;
 
+				deferringGlobalSignatures = false;
+				FinishDeferringGlobalSignatures(freeze: true);
+
 				this.EntryId = Int64.Max(lastEntryId, this.EntryId);
 				return this.EntryId;
 			}
 			finally
 			{
+				if (deferringGlobalSignatures) FinishDeferringGlobalSignatures(freeze: false);
 				ParsersPool.Return(parser);
 				eventsQueue = null;
 				symbolTable.RecoveringState = priorRecoveringState;
@@ -3892,7 +5224,23 @@ namespace Puppeteer.EventSourcing
 		internal void UnlockAndRunAlive()
 		{
 			if (catchUpFailed)
-				throw new LanguageException("Cannot run alive: red-black was suspended because the joining version could not re-apply a journaled Action. The replica is not replay-compatible with the committed state and stays fenced.");
+			{
+				string reason = replaySuspension == null
+					? "the joining version could not re-apply a journaled Action"
+					: replaySuspension.Message;
+				throw new LanguageException($"Cannot run alive: red-black was suspended ({reason}). The replica is not replay-compatible with the committed state and stays fenced.");
+			}
+
+			// The handover is where an awaited verdict becomes final: the primary's plane
+			// has had the whole catch-up to deliver it, so a failure still unaccounted for
+			// did not happen live, and a verdict held for an act this replica applied
+			// whole says the same the other way round.
+			ReplaySuspension unresolved = ReconcileReplayOutcomes(closing: true);
+			if (unresolved != null)
+			{
+				catchUpFailed = true;
+				throw LatchReplaySuspension(unresolved, new LanguageException(unresolved.Message));
+			}
 			if (!RecoveringStatusIsRunning) throw new Exception("The follower it's already stopped.");
 			if (currentTransition == ActorTransitions.Recovering) throw new Exception($"Invalid transition from {currentTransition} to {ActorTransitions.Recovering}");
 			if (currentTransition == ActorTransitions.Alive) throw new Exception($"Invalid transition from {currentTransition} to {ActorTransitions.Alive}");
@@ -3920,7 +5268,6 @@ namespace Puppeteer.EventSourcing
 		// the live post-commit drain (delivery is the transport's problem).
 		internal void ReissuePendingTells()
 		{
-			if (IsShadow) return;
 			ITransport transport = _transport;
 			if (transport == null) return;
 
@@ -3950,6 +5297,12 @@ namespace Puppeteer.EventSourcing
 
 		internal void CatchUpFromJournal(long targetEntryId)
 		{
+			// The second act of the same topology, and reached by its own callers (the
+			// ensemble's promotion, a host's explicit catch-up). It replays through a
+			// producer task the caller then blocks on, so it
+			// stalls in exactly the way described above.
+			RefuseRedBlackWithoutWorkerThreads(HasNoWorkerThreads, "Catching up a replica from the journal");
+
 			if (targetEntryId < 0) throw new ArgumentException("targetEntryId must be non-negative", nameof(targetEntryId));
 			if (isCatchingUp) throw new InvalidOperationException("CatchUp already in progress for this actor");
 			if (currentTransition != ActorTransitions.Recovered && currentTransition != ActorTransitions.Alive)
@@ -3962,14 +5315,36 @@ namespace Puppeteer.EventSourcing
 			isCatchingUp = true;
 			try
 			{
-				rwLock.EnterWriteLock();
+				EnterWriteLockToServe();
 				try
 				{
 					while (this.EntryId < targetEntryId)
 					{
-						ReplayPendingEventsForRedBlack();
+						try
+						{
+							ReplayPendingEventsForRedBlack();
+						}
+						catch (Exception catchUpEx) when (!catchUpFailed)
+						{
+							// Not an execution failure (those latch their own reason inside the
+							// drain): a record the joining version could not read, parse or
+							// resolve before executing it. An admitted act was well-formed when it
+							// was admitted, so this is a divergence by construction and the plane
+							// is not consulted.
+							catchUpFailed = true;
+							throw LatchReplaySuspension(RecordNotReapplied(catchUpEx), catchUpEx);
+						}
 						if (this.EntryId < targetEntryId)
 							Thread.Sleep(TimeSpan.FromSeconds(0.5));
+					}
+
+					// A verdict may have landed since its entry was replayed. What is still
+					// missing keeps being awaited: this is not the handover.
+					ReplaySuspension contradiction = ReconcileReplayOutcomes(closing: false);
+					if (contradiction != null)
+					{
+						catchUpFailed = true;
+						throw LatchReplaySuspension(contradiction, new LanguageException(contradiction.Message));
 					}
 				}
 				finally
@@ -3989,7 +5364,7 @@ namespace Puppeteer.EventSourcing
 		{
 			try
 			{
-				rwLock.EnterWriteLock();
+				EnterWriteLockToServe();
 				try
 				{
 					dairy.Trim(trimmed);
@@ -4032,6 +5407,22 @@ namespace Puppeteer.EventSourcing
 		// the concurrent behaviour. Production never sets it.
 		internal Action TestHookBeforeRunDistill;
 
+		// True when a Distill would find nothing to remove: no elision marker was recorded
+		// since the last Distill of this handler completed, and the journal has not grown
+		// past an elided last entry that Distill had to keep. Unknown counts as dirty: a
+		// handler that has not distilled yet, or one whose journal is buffered toward a
+		// remote store, always runs.
+		internal bool NothingToDistill
+		{
+			get
+			{
+				if (dairy == null || dairy.HasLocalBuffer) return false;
+				EventElisionStorage elisions = dairy.Storage?.EventElisionStorage;
+				if (elisions == null) return false;
+				return elisions.NothingToDistill(EntryId);
+			}
+		}
+
 		internal void Distill()
 		{
 			if (dairy == null) throw new LanguageException("Diary is not initialized. Call EventSourcingStorage first.");
@@ -4043,12 +5434,20 @@ namespace Puppeteer.EventSourcing
 
 			try
 			{
-				rwLock.EnterWriteLock();
+				EnterWriteLockToServe();
 				try
 				{
 					Interlocked.Increment(ref DistillRunCount);
+					EventElisionStorage elisions = dairy.Storage?.EventElisionStorage;
+					long generationAtStart = elisions?.ElisionGeneration ?? 0;
+					long headAtStart = EntryId;
 					TestHookBeforeRunDistill?.Invoke();
 					dairy.Distill();
+					if (elisions != null)
+					{
+						long pendingTail = headAtStart > 0 && elisions.IsEventElided(headAtStart) ? headAtStart : 0;
+						elisions.RecordDistilled(generationAtStart, pendingTail);
+					}
 				}
 				finally
 				{
@@ -4106,6 +5505,10 @@ namespace Puppeteer.EventSourcing
 
 			return result;
 		}
+
+		// The dialect the journal writes argument values in, for whoever renders them
+		// outside the journal (PerformError).
+		internal DatabaseType JournalDatabaseType => DatabaseType;
 
 		private DatabaseType DatabaseType
 		{
@@ -4192,19 +5595,29 @@ namespace Puppeteer.EventSourcing
 		internal long LastExecutedScriptMisses => Interlocked.Read(ref lastExecutedScriptMisses);
 		internal int LastExecutedScriptWindowCapacity => LastExecutedScriptWindowSize;
 
+		// Read without a lock: commands prepare against it before taking the write lock, and
+		// Reactions look Actions up from their own threads. Every mutation happens under the
+		// write lock, so writers never race each other.
+		// An Action's identity is its body AND its parameter shape (see ParameterShape): one body
+		// text may key several entries, one per parameter list it was performed with. The by-script
+		// index therefore holds an array per text, replaced (never mutated) on every write so a
+		// lock-free reader always sees a complete one. Writers hold the write lock, or run on the
+		// single-threaded replay of Define entries.
 		private class CommandCache
 		{
-			private readonly Dictionary<string, CommandCacheEntry> cmdCacheByScript = new Dictionary<string, CommandCacheEntry>();
-			private readonly Dictionary<int, CommandCacheEntry> cmdCacheById = new Dictionary<int, CommandCacheEntry>();
-			internal CommandCacheEntry Add(int id, string script, Program program, IReadOnlyDictionary<string, Type> globalSignature = null)
+			private readonly ConcurrentDictionary<string, CommandCacheEntry[]> cmdCacheByScript = new ConcurrentDictionary<string, CommandCacheEntry[]>();
+			private readonly ConcurrentDictionary<int, CommandCacheEntry> cmdCacheById = new ConcurrentDictionary<int, CommandCacheEntry>();
+			internal CommandCacheEntry Add(int id, string script, Program program, Parameters shapeParameters, string parameterDeclarations, IReadOnlyDictionary<string, Type> globalSignature = null)
 			{
 				if (id < 0) throw new ArgumentNullException(nameof(id));
 				ArgumentNullException.ThrowIfNullOrWhiteSpace(script);
 				ArgumentNullException.ThrowIfNull(program);
+				ArgumentNullException.ThrowIfNull(shapeParameters);
+				ArgumentNullException.ThrowIfNull(parameterDeclarations);
 
-				CommandCacheEntry commandCacheEntry = new CommandCacheEntry(id, script, program, globalSignature);
+				CommandCacheEntry commandCacheEntry = new CommandCacheEntry(id, script, program, new ParameterShape(shapeParameters), parameterDeclarations, globalSignature);
 
-				cmdCacheByScript.TryAdd(script, commandCacheEntry);
+				IndexByScript(script, commandCacheEntry);
 				cmdCacheById.TryAdd(id, commandCacheEntry);
 
 				return commandCacheEntry;
@@ -4220,12 +5633,54 @@ namespace Puppeteer.EventSourcing
 				ArgumentNullException.ThrowIfNullOrWhiteSpace(script);
 				ArgumentNullException.ThrowIfNull(entry);
 
-				cmdCacheByScript.TryAdd(script, entry);
+				IndexByScript(script, entry);
 			}
 
-			internal bool TryGetValue(string script, out CommandCacheEntry statements)
+			// A text keeps the first entry registered for each shape, as the single-valued index
+			// it replaces kept the first entry registered for each text.
+			private void IndexByScript(string script, CommandCacheEntry entry)
 			{
-				return cmdCacheByScript.TryGetValue(script, out statements);
+				cmdCacheByScript.AddOrUpdate(
+					script,
+					static (_, added) => new[] { added },
+					static (_, existing, added) =>
+					{
+						foreach (CommandCacheEntry known in existing)
+						{
+							if (ReferenceEquals(known, added) || known.Shape.SameAs(added.Shape)) return existing;
+						}
+						var grown = new CommandCacheEntry[existing.Length + 1];
+						Array.Copy(existing, grown, existing.Length);
+						grown[existing.Length] = added;
+						return grown;
+					},
+					entry);
+			}
+
+			// The entry of this text whose parameter shape is the one the call bound.
+			internal bool TryGetValue(string script, Parameters parameters, out CommandCacheEntry statements)
+			{
+				ArgumentNullException.ThrowIfNull(script);
+				ArgumentNullException.ThrowIfNull(parameters);
+
+				if (cmdCacheByScript.TryGetValue(script, out CommandCacheEntry[] entries))
+				{
+					foreach (CommandCacheEntry entry in entries)
+					{
+						if (parameters.HasUserShape(entry.Shape))
+						{
+							statements = entry;
+							return true;
+						}
+					}
+				}
+				statements = null;
+				return false;
+			}
+
+			internal IReadOnlyList<CommandCacheEntry> Entries()
+			{
+				return cmdCacheById.Values.OrderBy(entry => entry.Id).ToList();
 			}
 
 			internal bool TryGetValue(int id, out CommandCacheEntry CommandCache)
@@ -4241,6 +5696,39 @@ namespace Puppeteer.EventSourcing
 			{
 				return cmdCacheByScript.ContainsKey(script);
 			}
+
+			// Attention mechanism: evict a body whose every commitment has closed. Every
+			// entry of the body (one per parameter shape) leaves under all its keys:
+			// canonical render, raw-text aliases, id. A later identical body is minted
+			// afresh from the Define the journal keeps. Callers hold the write lock, as
+			// every other mutation of this cache.
+			internal bool RemoveByScript(string script)
+			{
+				ArgumentNullException.ThrowIfNullOrWhiteSpace(script);
+				if (!cmdCacheByScript.TryGetValue(script, out CommandCacheEntry[] evicted)) return false;
+
+				var rewritten = new List<KeyValuePair<string, CommandCacheEntry[]>>();
+				foreach (KeyValuePair<string, CommandCacheEntry[]> pair in cmdCacheByScript)
+				{
+					var kept = new List<CommandCacheEntry>(pair.Value.Length);
+					foreach (CommandCacheEntry entry in pair.Value)
+					{
+						if (Array.IndexOf(evicted, entry) < 0) kept.Add(entry);
+					}
+					if (kept.Count != pair.Value.Length) rewritten.Add(new KeyValuePair<string, CommandCacheEntry[]>(pair.Key, kept.ToArray()));
+				}
+				foreach (KeyValuePair<string, CommandCacheEntry[]> pair in rewritten)
+				{
+					if (pair.Value.Length == 0) cmdCacheByScript.TryRemove(pair.Key, out _);
+					else cmdCacheByScript[pair.Key] = pair.Value;
+				}
+				foreach (CommandCacheEntry entry in evicted)
+				{
+					cmdCacheById.TryRemove(entry.Id, out _);
+					entry.MarkEvicted();
+				}
+				return true;
+			}
 		}
 
 		internal class CommandCacheEntry
@@ -4253,32 +5741,67 @@ namespace Puppeteer.EventSourcing
 			private readonly int id;
 			private readonly string script;
 			private readonly Program program;
-			private readonly IReadOnlyDictionary<string, Type> globalSignature;
-			internal CommandCacheEntry(int id, string script, Program program, IReadOnlyDictionary<string, Type> globalSignature = null)
+			private volatile IReadOnlyDictionary<string, Type> globalSignature;
+			private readonly string parameterDeclarations;
+			private readonly ParameterShape shape;
+			internal CommandCacheEntry(int id, string script, Program program, ParameterShape shape, string parameterDeclarations, IReadOnlyDictionary<string, Type> globalSignature = null)
 			{
 				ArgumentNullException.ThrowIfNullOrWhiteSpace(script);
 				ArgumentNullException.ThrowIfNull(program);
+				ArgumentNullException.ThrowIfNull(shape);
+				ArgumentNullException.ThrowIfNull(parameterDeclarations);
 
 				this.id = id;
 				this.script = script;
 				this.program = program;
+				this.shape = shape;
+				this.parameterDeclarations = parameterDeclarations;
 				this.globalSignature = globalSignature ?? EmptyGlobalSignature;
 			}
 
 			internal int Id { get { return id; } }
 
+			// The parameter list the Action's Define declared, frozen with the entry: the half of
+			// the Action's identity its body text does not carry (see ParameterShape).
+			internal ParameterShape Shape { get { return shape; } }
+
 			internal string Script { get { return script; } }
+
+			// A command that found this entry before the lock may reach admission after the
+			// entry left the cache; admission reads this to prepare it anew.
+			private volatile bool evicted;
+
+			internal bool IsEvicted { get { return evicted; } }
+
+			internal void MarkEvicted()
+			{
+				evicted = true;
+			}
 
 			internal Program Program { get { return program; } }
 
 			// A2 (reactions ref-resolution): the immutable { globalName -> ForcedType }
-			// signature resolved once at Define time, under the write lock, with the
-			// actor's globals in scope. A Reaction observing this Action reuses these
-			// exact per-Action global types to seed its own (separate) symbol table
-			// before resolving the body, so reference resolution no longer depends on
-			// which events the Reaction happened to replay. Frozen after construction
-			// and never mutated, so it is safe to share across the Reaction threads.
+			// signature resolved once, under the write lock, with the actor's globals in
+			// scope. A Reaction observing this Action reuses these exact per-Action global
+			// types to seed its own (separate) symbol table before resolving the body, so
+			// reference resolution no longer depends on which events the Reaction happened
+			// to replay. An Action materialized during a replay drain is frozen when the
+			// drain ends and reads as empty until then; the map itself is never mutated, so
+			// it is safe to share across the Reaction threads.
 			internal IReadOnlyDictionary<string, Type> GlobalSignature { get { return globalSignature; } }
+
+			internal void FreezeDeferredGlobalSignature(IReadOnlyDictionary<string, Type> signature)
+			{
+				globalSignature = signature ?? EmptyGlobalSignature;
+			}
+
+			// The Action's parameter declarations, rendered once when the Action enters the
+			// cache and never mutated, so a Reaction can read the Action's shape off the write
+			// lock. Program.Parameters is not that: it is bound to the Parameters instance of
+			// whichever invocation last loaded its arguments (or, compiled, of the first one),
+			// an instance the caller owns and the pool recycles, so its contents can change
+			// under a reader on another thread at any moment.
+			internal string ParameterDeclarations { get { return parameterDeclarations; } }
 
 		}
 
@@ -4666,9 +6189,6 @@ namespace Puppeteer.EventSourcing
 					break;
 			}
 
-			if (!string.IsNullOrEmpty(record.ExposeData))
-				formatter.Field("exposeData", record.ExposeData);
-
 			formatter.EndDocument();
 			return sb.ToString();
 		}
@@ -4803,6 +6323,123 @@ namespace Puppeteer.EventSourcing
 			return sb.ToString();
 		}
 
+		// The Actions this actor has journaled, as the matcher sees them: the canonical body
+		// and the parameter declarations of each. An Action exists here once its verb was
+		// first performed, so a verb never performed yet is absent. An upgrade is left out:
+		// it builds the actor's memory, it is not a verb anyone performs again.
+		internal IReadOnlyList<CommandCacheEntry> JournaledActions()
+		{
+			return actionCommands.Entries().Where(entry => !entry.Script.TrimStart().StartsWith("upgrade", StringComparison.Ordinal)).ToList();
+		}
+
+		// Decides whether the Seek recognises a verb body, and which parameter each of its
+		// $-captures reads (see Follower.VerbRecognition). The body is resolved against the
+		// types of the actor's memory, so a verb that touches a slot the actor does not hold
+		// cannot be recognised. Diagnostic only: it does not run the body and does not touch
+		// the Reaction the Seek belongs to.
+		internal Follower.VerbRecognition RecognizeVerb(Follower.ReactionEngine seek, string body, string parameterDeclarations)
+		{
+			ArgumentNullException.ThrowIfNull(seek);
+			ArgumentException.ThrowIfNullOrWhiteSpace(body);
+			ArgumentNullException.ThrowIfNull(parameterDeclarations);
+
+			Parameters probe = parameterDeclarations.Length == 0 ? new Parameters() : new Parameters(parameterDeclarations);
+			Dictionary<object, string> probeNames = Follower.VerbRecognition.FillProbe(probe);
+
+			try
+			{
+				Program program = ResolveDetached(body, probe, out SymbolTable table);
+
+				HashSet<string> declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+				foreach (Parameter parameter in probe) declared.Add(parameter.Name);
+				table.CurrentActionParameterNames = declared;
+				table.CurrentActionArguments = probe;
+
+				Parameters captured = new Parameters();
+				for (int i = 0; i < seek.Patterns.Count; i++)
+				{
+					if (!seek.Patterns[i].Match(body, DateTime.Now, captured, table, cachedProgram: program)) return Follower.VerbRecognition.NotAdmitted;
+				}
+
+				List<Follower.CaptureBinding> bindings = new List<Follower.CaptureBinding>();
+				foreach (Parameter capture in captured)
+				{
+					if (Parameters.IsSystemNow(capture)) continue;
+					object value = capture.GetValue();
+					string parameter = value != null && probeNames.TryGetValue(value, out string name) ? name : null;
+					bindings.Add(new Follower.CaptureBinding("$" + capture.Name, parameter, parameter == null ? value : null));
+				}
+				return new Follower.VerbRecognition(true, bindings, null);
+			}
+			catch (LanguageException e)
+			{
+				return Follower.VerbRecognition.Refused(e.Message);
+			}
+		}
+
+		// The text the journal would hold for a verb body, so a declared verb can be told
+		// apart from, or paired with, an Action already journaled. Null when the body does
+		// not resolve against the actor's memory.
+		internal string CanonicalBody(string body, string parameterDeclarations)
+		{
+			ArgumentException.ThrowIfNullOrWhiteSpace(body);
+			ArgumentNullException.ThrowIfNull(parameterDeclarations);
+
+			Parameters shape = parameterDeclarations.Length == 0 ? new Parameters() : new Parameters(parameterDeclarations);
+			try
+			{
+				return ResolveDetached(body, shape, out _).ConvertToString(this.DatabaseType);
+			}
+			catch (LanguageException)
+			{
+				return null;
+			}
+		}
+
+		// Parses and resolves a body in a symbol table of its own, seeded with the types of
+		// the slots of the actor's memory the body references, so the actor's own table is
+		// never written.
+		private Program ResolveDetached(string body, Parameters parameters, out SymbolTable table)
+		{
+			IReadOnlyDictionary<string, Type> memoryTypes;
+			rwLock.EnterWriteLock();
+			try
+			{
+				memoryTypes = FreezeGlobalSignature(body, parameters);
+			}
+			finally
+			{
+				rwLock.ExitWriteLock();
+			}
+
+			table = new SymbolTable();
+			// No signature at all when the body references no typed slot of the memory (a
+			// slot the actor has not created yet included): the body resolves on its own.
+			if (memoryTypes != null)
+			{
+				foreach (KeyValuePair<string, Type> slot in memoryTypes)
+				{
+					if (slot.Value != null) table.SetVariable(slot.Key, null, slot.Value);
+				}
+			}
+
+			ConcurrentParsersPool parsers = new ConcurrentParsersPool(Libraries, table, 1);
+			Parser parser = parsers.Rent();
+			Program program;
+			try
+			{
+				parser.SetSource(body);
+				program = parser.Parse(isQuery: false, isCheck: false);
+			}
+			finally
+			{
+				parsers.Return(parser);
+			}
+			program.LoadArguments(parameters);
+			program.SolveReferences(parameters, withStaticValidation: true);
+			return program;
+		}
+
 		public string FindPattern(string patternDsl)
 		{
 			ArgumentNullException.ThrowIfNullOrWhiteSpace(patternDsl);
@@ -4816,32 +6453,23 @@ namespace Puppeteer.EventSourcing
 			reactions.SetDairyStorage(dairy.Storage);
 
 			// Temporary Reaction: it is NOT added to the Reactions registry (it is built
-			// directly via the internal constructor). Minimal side effect: the first
-			// invocation with this pattern creates (formattedReaction -> reactionId) in
-			// DiaryStorage.ReactionRegistry; re-invocations of the same pattern reuse
-			// the id. Deterministic internal name (hash of the pattern) so the
-			// registry bounces the same row instead of growing.
+			// directly via the internal constructor) and it runs as a dry match, so it
+			// leaves nothing in the DiaryStorage either: no ReactionRegistry row and no
+			// checkpoint. FindPattern is a query, not a persistent reaction; a query
+			// that persisted a checkpoint would resume AFTER its last match on the next
+			// invocation and break "same pattern + same journal -> same result".
+			// Persistent backends also reject a checkpoint reset (positive entryId,
+			// monotonic cursor), so not persisting is the only backend-agnostic way to
+			// keep that property. Deterministic internal name (hash of the pattern) so
+			// two concurrent queries of the same pattern are recognizably the same.
 			string ephemeralName = "__find_pattern_" + StableHash(patternDsl);
-			var ephemeral = new Follower.Reaction(reactions, ephemeralName, Follower.ReactionMode.Job, Follower.ReactionActivation.Company);
+			var ephemeral = new Follower.Reaction(reactions, ephemeralName, Follower.ReactionMode.Job, Follower.ReactionActivation.Company).AsDryMatch();
 			ephemeral.WithSharedHydration().Seek("FindMatch").OnMatch(patternDsl);
 			// No Action plane — ExecuteAction treats ReactionActionType.None as a
 			// no-op (explicit case in the switch), but MatchTree still calls
 			// RecordCompleteMatch before invoking the action, so the
 			// LastMatches ring fills as-is.
 			ephemeral.Execute();
-
-			// Idempotency: FindPattern is a query, not a persistent reaction. The
-			// Reactions engine saves per-seek checkpoints after matching (necessary
-			// for incremental batches in real reactions); for FindPattern that
-			// breaks the "same pattern + same journal -> same result" property:
-			// the second invocation would start AFTER the last match and return
-			// empty. Reset the reactionId/seek checkpoint to (0, 0) so the
-			// next query re-starts from genesis. Single-seek by construction
-			// of FindPattern (.Seek("FindMatch")), so only level 0.
-			if (ephemeral.ReactionId > 0)
-			{
-				dairy.Storage.SaveReactionLastProcessedEntryId(ephemeral.ReactionId, 0, 0);
-			}
 
 			var sb = new StringBuilder();
 			var formatter = new ToonFormatter();
@@ -5088,6 +6716,11 @@ namespace Puppeteer.EventSourcing
 				{
 					// Slot reuse: NOT purged. The caller's configure overwrites
 					// the values on the already-formed Parameter/VariableSymbol.
+					// The key is the operation text, not the parameter list: callers
+					// of one text may bind different lists. Every slot starts the
+					// rent unbound, and the renter's EndBinding drops the slots its
+					// caller did not bind (see Parameters.BeginBinding).
+					item.BeginBinding();
 					return item;
 				}
 				// First Rent of this shape (or empty stack due to concurrency): a new

@@ -1,5 +1,6 @@
 using Puppeteer.EventSourcing.Follower;
 using System;
+using System.Globalization;
 using System.Linq.Expressions;
 using System.Text;
 
@@ -38,7 +39,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 
 		internal override void write(StringBuilder result, DatabaseType databaseType)
 		{
-			result.Append(value);
+			// Journaled canonical text: the digits and the sign are the language's, not
+			// the host culture's, so the rendering names the invariant form.
+			result.Append(value.ToString(CultureInfo.InvariantCulture));
 		}
 
 		internal override void Visit(ASTVisitor v)

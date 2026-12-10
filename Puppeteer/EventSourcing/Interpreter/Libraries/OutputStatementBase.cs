@@ -144,10 +144,6 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 
 		internal override void Execute(ExecutionOutput output)
 		{
-			if (output.IsRehydrating && this is ExposeStatementIndividual)
-			{
-				return;
-			}
 			var buffer = GetTargetBuffer(output);
 			if (!buffer.IsWriting)
 			{
@@ -251,6 +247,14 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			else if (outputAppendMethod == null && resultType.IsClass && resultType != typeof(string))
 			{
 				outputAppendMethod = AppendObjectMethod;
+			}
+
+			// A value type with no typed overload (e.g. Nullable<T>) falls back to Append(object), which
+			// only accepts it boxed. Boxing an empty Nullable<T> yields null, the same value the
+			// interpreter hands to that overload.
+			if (outputAppendMethod == AppendObjectMethod && resultType.IsValueType)
+			{
+				result = Expression.Convert(result, typeof(object));
 			}
 
 			return Expression.IfThen(

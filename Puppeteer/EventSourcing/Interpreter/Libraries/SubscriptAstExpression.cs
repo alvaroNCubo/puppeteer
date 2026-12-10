@@ -27,6 +27,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			this.indices = indices;
 		}
 
+		internal AstExpression Collection => collection;
+
 		internal override Type ComputeType()
 		{
 			Type collectionType = collection.ComputeType();
@@ -116,7 +118,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				throw new LanguageException($"Type '{collectionType.Name}' does not support the subscript operator '[]' with {indices.Length} index(es).");
 
 			object[] keys = BindIndexValues(indexerProp);
-			return indexerProp.GetValue(col, keys);
+			return indexerProp.GetValue(col, BindingFlags.DoNotWrapExceptions, null, keys, null);
 		}
 
 		internal override Expression ExecuteExpression(ParameterExpression parametersParam)
@@ -190,7 +192,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				throw new LanguageException($"The indexer '[]' of type '{collectionType.Name}' is read-only and cannot be assigned.");
 
 			object[] keys = BindIndexValues(indexerProp);
-			indexerProp.SetValue(col, CoerceValue(value, indexerProp.PropertyType), keys);
+			indexerProp.SetValue(col, CoerceValue(value, indexerProp.PropertyType), BindingFlags.DoNotWrapExceptions, null, keys, null);
 		}
 
 		// Left-hand side (L-value) compiled: produces the Expression that writes value into the cell.

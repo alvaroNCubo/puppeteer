@@ -249,16 +249,20 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				return InvokeMethod();
 			}
 
-			FieldInfo fieldInfo = FindField();
+			// The receiver is evaluated once and shared by the member lookup and the read. In a
+			// chain the receiver is the whole prefix, so evaluating it per helper would run the
+			// prefix (and its side effects) several times per link: exponential in the chain length.
+			object instance = GetTarget();
+			FieldInfo fieldInfo = FindField(instance);
 			if (fieldInfo != null)
 			{
-				return ReadField(fieldInfo);
+				return ReadField(instance, fieldInfo);
 			}
 
-			PropertyInfo propertyInfo = FindProperty();
+			PropertyInfo propertyInfo = FindProperty(instance);
 			if (propertyInfo != null)
 			{
-				return InvokeGetProperty(propertyInfo);
+				return InvokeGetProperty(instance, propertyInfo);
 			}
 			throw new LanguageException($"Unknown property or method '{(propertyName == null ? methodName : propertyName)}'.");
 		}
@@ -276,21 +280,23 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				return InvokeMethodExpression(parametersParam);
 			}
 
+			// The receiver is built once and handed to the helpers. In a chain the receiver is the
+			// whole prefix, so building it again in each helper doubled the work per link.
 			var instanceExpr = GetTargetExpression(parametersParam);
 
 			if (isMethodNotProperty)
 			{
-				return InvokeMethodExpression(parametersParam);
+				return InvokeMethodExpression(parametersParam, instanceExpr);
 			}
 			FieldInfo fieldInfo = FindField(instanceExpr.Type);
 			if (fieldInfo != null)
 			{
-				return ReadFieldExpression(parametersParam, fieldInfo);
+				return ReadFieldExpression(instanceExpr, fieldInfo);
 			}
 			PropertyInfo propertyInfo = FindProperty(instanceExpr.Type);
 			if (propertyInfo != null)
 			{
-				return InvokeGetPropertyExpression(parametersParam, propertyInfo);
+				return InvokeGetPropertyExpression(parametersParam, instanceExpr, propertyInfo);
 			}
 
 			// Polymorphic resolution in compiled mode: when the declared type is
@@ -393,10 +399,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			throw new LanguageException($"Unknown property or method '{(propertyName == null ? methodName : propertyName)}'.");
 		}
 
-		private FieldInfo FindField()
+		private FieldInfo FindField(object instance)
 		{
 			FieldInfo foundField = null;
-			object instance = GetTarget();
 			foreach (FieldInfo field in instance.GetType().GetFields(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance))
 			{
 				bool settable = !field.IsInitOnly;
@@ -409,10 +414,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			return foundField;
 		}
 
-		private PropertyInfo FindProperty()
+		private PropertyInfo FindProperty(object instance)
 		{
 			PropertyInfo foundProperty = null;
-			object instance = GetTarget();
 			foreach (PropertyInfo property in instance.GetType().GetProperties(BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance))
 			{
 				string currentPropertyName = property.Name;
@@ -812,9 +816,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			return signatures;
 		}
 
-		private object ReadField(FieldInfo fieldToRead)
+		private object ReadField(object instance, FieldInfo fieldToRead)
 		{
-			object instance = GetTarget();
 			bool fieldFound = fieldToRead != null;
 			if (!fieldFound)
 			{
@@ -852,7 +855,9 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				targetMethod = targetMethod.MakeGenericMethod(elementType);
 				instance = null;
 			}
-			result = targetMethod.Invoke(instance, parameterValues);
+			// The domain's own exception reaches the caller, as in the compiled mode: without
+			// DoNotWrapExceptions reflection wraps it in a TargetInvocationException.
+			result = targetMethod.Invoke(instance, BindingFlags.DoNotWrapExceptions, null, parameterValues, null);
 
 			return result;
 		}
@@ -869,12 +874,12 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			}
 
 			object[] parameterValues = BindValuesForMethod(targetMethod, null, false);
-			return targetMethod.Invoke(null, parameterValues);
+			return targetMethod.Invoke(null, BindingFlags.DoNotWrapExceptions, null, parameterValues, null);
 		}
 
 		// Replaces the per-argument loop inside InvokeMethodExpression with
 		// BindValueExpressionsToParameters.
-		private Expression InvokeMethodExpression(ParameterExpression parametersParam)
+		private Expression InvokeMethodExpression(ParameterExpression parametersParam, Expression receiver = null)
 		{
 			Type staticReceiverType = ResolveStaticReceiverType();
 			if (staticReceiverType != null)
@@ -882,7 +887,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				return InvokeStaticMethodExpression(staticReceiverType, parametersParam);
 			}
 
-			var instanceExpr = GetTargetExpression(parametersParam);
+			var instanceExpr = receiver ?? GetTargetExpression(parametersParam);
 
 			Type[] signatures = GetArgumentSignature();
 
@@ -1068,7 +1073,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				targetMethod = targetMethod.MakeGenericMethod(elementType);
 				instance = null;
 			}
-			return targetMethod.Invoke(instance, parameterValues);
+			return targetMethod.Invoke(instance, BindingFlags.DoNotWrapExceptions, null, parameterValues, null);
 		}
 
 		// Value-binding twin of BindValuesForMethod that consumes pre-evaluated argument values
@@ -1217,7 +1222,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			PropertyInfo propertyInfo = FindProperty(runtimeType);
 			if (propertyInfo != null)
 			{
-				return propertyInfo.GetValue(instance);
+				return propertyInfo.GetValue(instance, BindingFlags.DoNotWrapExceptions, null, null, null);
 			}
 
 			throw new LanguageException($"Unknown property or method '{propertyName ?? methodName}' on type '{runtimeType.Name}'.");
@@ -1324,15 +1329,14 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			return Expression.Call(instanceExpr, targetMethod, finalArguments);
 		}
 
-		private object InvokeGetProperty(PropertyInfo propertyToInvoke)
+		private object InvokeGetProperty(object instance, PropertyInfo propertyToInvoke)
 		{
-			object instance = GetTarget();
 			bool methodFound = propertyToInvoke != null;
 			if (!methodFound)
 			{
 				ParserValidation.methodValidation(instance.GetType(), methodName, GetArgumentSignature());
 			}
-			object result = propertyToInvoke.GetValue(instance, BindValuesForPropertyGet(propertyToInvoke));
+			object result = propertyToInvoke.GetValue(instance, BindingFlags.DoNotWrapExceptions, null, BindValuesForPropertyGet(propertyToInvoke), null);
 			return result;
 		}
 
@@ -2081,15 +2085,13 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 		protected internal abstract Expression GetTargetExpression(ParameterExpression parametersParam);
 
 
-		private Expression ReadFieldExpression(ParameterExpression parametersParam, FieldInfo fieldInfo)
+		private Expression ReadFieldExpression(Expression instanceExpr, FieldInfo fieldInfo)
 		{
-			var instanceExpr = GetTargetExpression(parametersParam);
 			return Expression.Field(instanceExpr, fieldInfo);
 		}
 
-		private Expression InvokeGetPropertyExpression(ParameterExpression parametersParam, PropertyInfo propertyInfo)
+		private Expression InvokeGetPropertyExpression(ParameterExpression parametersParam, Expression instanceExpr, PropertyInfo propertyInfo)
 		{
-			var instanceExpr = GetTargetExpression(parametersParam);
 			var argumentExprs = new List<Expression>();
 			if (arguments != null)
 			{

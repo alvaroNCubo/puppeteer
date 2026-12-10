@@ -45,6 +45,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			this.symbolTable = symbolTable;
 		}
 
+		internal Id Receiver => id;
+
 		internal string Id()
 		{
 			return id.Name;
@@ -226,7 +228,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 				{
 					string memberName = Property() ?? Method();
 
-					patternAst.RegisterMemberAccess(id.Name, memberName, memberInfo, position, idType);
+					patternAst.RegisterMemberAccess(id.Name, memberName, memberInfo, position, idType, id.IsLocalVariable);
 					System.Diagnostics.Debug.WriteLine($"[DottedId.PreparePatternMatching]   RegisterMemberAccess called: {id.Name}.{memberName}");
 
 					if (memberInfo is MethodInfo methodInfo)
@@ -238,7 +240,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 						}
 
 						List<object> argumentValues = base.GetArgumentValues();
-						patternAst.RegisterMethodCall(methodInfo, target, argumentValues, position, id.Name, idType);
+						patternAst.RegisterMethodCall(methodInfo, target, argumentValues, position, id.Name, idType, id.IsLocalVariable);
 						System.Diagnostics.Debug.WriteLine($"[DottedId.PreparePatternMatching]   RegisterMethodCall called: {methodInfo.DeclaringType?.Name}.{methodInfo.Name}");
 					}
 
@@ -279,7 +281,7 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 					arguments[i].write(result, databaseType);
 				}
 				result.Append(')');
-
+				NewInstance.WriteNamespaceClause(result, targetNamespace);
 			}
 		}
 

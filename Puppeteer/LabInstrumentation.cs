@@ -142,6 +142,53 @@ namespace Puppeteer
 		internal static void IncrementMethodCacheMiss() => Interlocked.Increment(ref _methodCacheMisses);
 		internal static void IncrementMethodCacheUncacheable() => Interlocked.Increment(ref _methodCacheUncacheable);
 
+		// --- Phases of a command's write-lock critical section -------------------------
+		// The write lock admits one command at a time and blocks every other endpoint of
+		// the puppet, readers included, so the time it is HELD is the actor's throughput
+		// bound. These accumulators split that hold into the work done under it, and add
+		// the time callers spent WAITING to acquire it. Gated by WriteLockTimingEnabled so
+		// production pays nothing; a lab turns it on, runs a workload and reads the totals.
+		public enum WriteLockPhase
+		{
+			Wait,
+			Hold,
+			Admit,
+			Recheck,
+			Bind,
+			Perform,
+			Journal,
+			Housekeeping,
+		}
+
+		public static bool WriteLockTimingEnabled;
+
+		// Robustness labs: fires when a phase of a command's write-lock critical section ends, on
+		// the command's own thread and while the lock is still held. A lab can block inside it to
+		// hold the command at an exact instant (after Bind: nothing has run; after Perform: the
+		// command ran in memory and nothing is written; after Journal: the entry is written and the
+		// caller is not yet answered) and inspect what a crash at that instant would leave. Null in
+		// production, where it costs one null check per phase.
+		public static Action<WriteLockPhase> OnWriteLockPhaseEnded;
+
+		private static readonly long[] _writeLockPhaseTicks = new long[Enum.GetValues<WriteLockPhase>().Length];
+		private static long _writeLockHolds;
+
+		internal static void AddWriteLockPhaseTicks(WriteLockPhase phase, long ticks) =>
+			Interlocked.Add(ref _writeLockPhaseTicks[(int)phase], ticks);
+
+		internal static void IncrementWriteLockHolds() => Interlocked.Increment(ref _writeLockHolds);
+
+		public static double WriteLockPhaseElapsedMs(WriteLockPhase phase) =>
+			TicksToMs(Interlocked.Read(ref _writeLockPhaseTicks[(int)phase]));
+
+		public static long WriteLockHolds => Interlocked.Read(ref _writeLockHolds);
+
+		public static void ResetWriteLockPhaseTicks()
+		{
+			for (int i = 0; i < _writeLockPhaseTicks.Length; i++) Interlocked.Exchange(ref _writeLockPhaseTicks[i], 0);
+			Interlocked.Exchange(ref _writeLockHolds, 0);
+		}
+
 		public static void ResetStageTicks()
 		{
 			Interlocked.Exchange(ref _parseTicks, 0);

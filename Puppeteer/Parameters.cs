@@ -27,6 +27,10 @@ namespace Puppeteer
 		// PurgeUserParameters so it is not left dangling toward an already-removed slot.
 		private Parameter nowSlot;
 
+		// Between BeginBinding and EndBinding: the slots not yet bound belong to an earlier caller
+		// of the same pool key, and a caller may redeclare one with another type or modifier.
+		private bool bindingOpen;
+
 		public Parameters() { }
 
 		// No type resolver: a parameter declaration is read against the LANGUAGE's primitive
@@ -265,7 +269,21 @@ namespace Puppeteer
 					break;
 				}
 			}
-			if (parameter == null)
+			if (parameter != null && bindingOpen && !parameter.IsBoundInCurrentBinding && !IsSystemNow(parameter)
+				&& (parameter.ParameterType != Parameter.NormalizeParameterType(parameterType) || parameter.ParameterModifier != parameterKind
+					|| parameter.IsNullable != Parameter.IsNullableDeclaration(parameterType)))
+			{
+				// A slot left by an earlier caller of the same pool key, declared with another type,
+				// modifier or nullability: this caller declares the parameter anew instead of
+				// inheriting the earlier declaration. Nullability counts because the stored type
+				// erases it (int? is stored as int), so comparing types alone would hand an `int?`
+				// caller a slot that refuses its null, or an `int` caller one that answers null.
+				// The new slot takes the old one's position.
+				int position = parameters.IndexOf(parameter);
+				parameter = new Parameter(parameterKind, parameterName, parameterType);
+				parameters[position] = parameter;
+			}
+			else if (parameter == null)
 			{
 				parameter = new Parameter(parameterKind, parameterName, parameterType);
 				parameters.Add(parameter);
@@ -285,6 +303,62 @@ namespace Puppeteer
 				}
 			}
 			parameter.Value = value;
+			parameter.IsBoundInCurrentBinding = true;
+		}
+
+		// A Parameters rented by shape keeps the slots of its previous caller, so the next caller
+		// only overwrites values. The pool key is the operation text, and one text may be performed
+		// by callers that bind different parameter lists: a slot the current caller does not bind
+		// would otherwise keep the previous caller's value, run with it and be journaled as an
+		// argument this call never supplied. BeginBinding marks every slot unbound; each slot the
+		// caller sets is marked bound again (SetParameter); EndBinding drops the rest. The slots
+		// the caller does bind keep their identity, so reuse still avoids re-allocating them.
+		internal void BeginBinding()
+		{
+			if (this == EMPTY) throw new LanguageException("Parameters can not be modified for empty instance");
+
+			foreach (Parameter parameter in parameters)
+			{
+				parameter.IsBoundInCurrentBinding = false;
+			}
+			bindingOpen = true;
+		}
+
+		internal void EndBinding()
+		{
+			if (this == EMPTY) throw new LanguageException("Parameters can not be modified for empty instance");
+
+			bindingOpen = false;
+			bool anyUnbound = false;
+			foreach (Parameter parameter in parameters)
+			{
+				if (!parameter.IsBoundInCurrentBinding && !IsSystemNow(parameter))
+				{
+					anyUnbound = true;
+					break;
+				}
+			}
+			if (!anyUnbound) return;
+
+			// The system Now is injected by the framework on every Perform, not bound by the caller.
+			parameters.RemoveAll(static parameter => !parameter.IsBoundInCurrentBinding && !IsSystemNow(parameter));
+		}
+
+		// True when this set's user parameters (the system Now excluded) are, in order, the ones
+		// the shape froze: same names, same types, same modifier as a Define header records it.
+		internal bool HasUserShape(ParameterShape shape)
+		{
+			ArgumentNullException.ThrowIfNull(shape);
+
+			int position = 0;
+			foreach (Parameter parameter in parameters)
+			{
+				if (IsSystemNow(parameter)) continue;
+				if (position >= shape.Count) return false;
+				if (!shape.Matches(position, parameter)) return false;
+				position++;
+			}
+			return position == shape.Count;
 		}
 
 		internal Parameter this[string parameterName]
@@ -429,6 +503,67 @@ namespace Puppeteer
 			}
 		}
 
+		// True when the executing member returns values into this set: an Out or InOut slot,
+		// or an Eval slot whose value is frozen where the act is lived.
+		internal bool DeclaresOutputs()
+		{
+			foreach (Parameter parameter in parameters)
+			{
+				int kind = parameter.ParameterModifier;
+				if (kind == Parameter.Out || kind == Parameter.InOut || kind == Parameter.Eval) return true;
+			}
+			return false;
+		}
+
+		// The values this set's Out and InOut slots hold, for a caller in another process: a
+		// command forwarded over a transport runs on a Parameters rebuilt from the wire, so the
+		// caller's own slots never receive its results. The journal's argument format cannot
+		// carry them as declared (an Out is always written as the '?' placeholder), so each
+		// result is re-declared as an In slot, under its own name, whose argument the format does
+		// carry. A value type is re-declared nullable so a slot the command left empty travels
+		// as the null marker instead of being refused. Empty when the set declares no Out or
+		// InOut. The reader is ReadBackOutputsFromTransport.
+		//
+		// An Eval slot travels too: the executing member froze its value in the act, and a
+		// caller there reads it from its own slot afterwards, so a caller elsewhere must too.
+		internal string SerializeOutputsForTransport(DatabaseType databaseType)
+		{
+			if (databaseType < 0) throw new ArgumentOutOfRangeException(nameof(databaseType));
+
+			Parameters outputs = null;
+			foreach (Parameter parameter in parameters)
+			{
+				int kind = parameter.ParameterModifier;
+				if (kind != Parameter.Out && kind != Parameter.InOut && kind != Parameter.Eval) continue;
+
+				outputs ??= new Parameters();
+				Type type = parameter.ParameterType;
+				Type carried = type.IsValueType ? typeof(Nullable<>).MakeGenericType(type) : type;
+				outputs[Parameter.In, parameter.Name, carried] = parameter.GetValue();
+			}
+			return outputs == null ? string.Empty : outputs.SerializeForTransport(databaseType);
+		}
+
+		// Writes the results SerializeOutputsForTransport carried into THIS set's Out, InOut and
+		// Eval slots, matched by name, exactly as a local execution leaves them. An Eval the
+		// reply does not carry (a sender that predates it) stays unresolved, never a default.
+		internal void ReadBackOutputsFromTransport(string serializedOutputs)
+		{
+			ArgumentNullException.ThrowIfNull(serializedOutputs);
+			if (serializedOutputs.Length == 0) return;
+
+			Parameters returned = DeserializeFromTransport(serializedOutputs);
+			WriteBackOutputsFrom(returned);
+
+			foreach (Parameter destination in parameters)
+			{
+				if (destination.ParameterModifier != Parameter.Eval) continue;
+				if (!returned.ContainsParameter(destination.Name)) continue;
+
+				destination.WriteBackComputedValue(returned[destination.Name].GetValue());
+			}
+		}
+
 		// Phase 4 of the Action refactor: convert the canonical parameter declaration
 		// text (`[out|inout ]name:type, ...`) used in Define statements into the
 		// modifier-prefixed `In,name:type,Out,name:type,...` form that the Parameters(string)
@@ -555,7 +690,7 @@ namespace Puppeteer
 			return string.Empty;
 		}
 
-		private static string CanonicalTypeName(Type type)
+		internal static string CanonicalTypeName(Type type)
 		{
 			if (type == typeof(int)) return "int";
 			if (type == typeof(long)) return "long";
@@ -1163,6 +1298,14 @@ namespace Puppeteer
 
 		internal string ArgumentsAsString(DatabaseType databaseType)
 		{
+			return ArgumentsAsString(databaseType, evalsPending: false);
+		}
+
+		// evalsPending: every Eval slot is written as the '?' marker whatever it holds, so the
+		// blob carries the QUESTION (the declaration, with its expression, travels in the
+		// declarations half) and never an answer. See SerializeForForwarding.
+		private string ArgumentsAsString(DatabaseType databaseType, bool evalsPending)
+		{
 			if (databaseType < 0) throw new ArgumentOutOfRangeException(nameof(databaseType));
 			var sb = new StringBuilder();
 			bool isFirst = true;
@@ -1173,47 +1316,71 @@ namespace Puppeteer
 				if (IsSystemNow(parameter)) continue;
 
 				if (!isFirst) sb.Append(',');
-				Type parameterType = parameter.ParameterType;
-				if (parameter.ParameterModifier == Parameter.Out)
-				{
-					// Out is always a placeholder, scalar OR collection: its value is not persisted
-					// and is recomputed by re-execution on replay. This must precede the collection
-					// check below so a collection-typed Out also writes '?', staying symmetric with
-					// LoadArguments (which reads '?' for any Out regardless of type).
+				if (evalsPending && parameter.ParameterModifier == Parameter.Eval)
 					sb.Append('?');
-				}
-				else if (parameter.GetValue() == null)
-				{
-					// A null argument (nullable In/InOut) is journaled as '?' and restored to
-					// null by LoadArguments; without this it would fall into the primitive writer
-					// and unbox (int)null.
-					//
-					// The marker is only readable back into a NULLABLE slot: LoadArguments assigns
-					// null, and Parameter's In/InOut guard rejects null on a non-nullable declared
-					// type. Emitting it into a non-nullable slot would therefore write a row the
-					// reader cannot accept — and because rehydration is permissive, the act would
-					// silently DISAPPEAR from rebuilt state one restart later instead of failing.
-					// An empty non-nullable slot at write time means the value never reached this
-					// set (an Eval whose computed value was deposited elsewhere is the shape that
-					// exposed this), so fail HERE, where the defect is, naming the parameter.
-					if (!parameter.IsNullable)
-					{
-						throw new LanguageException($"Parameter '{parameter.Name}' of type '{parameterType.Name}' has no value; " +
-							"a non-nullable argument cannot be journaled as the null placeholder because it could not be read back.");
-					}
-					sb.Append('?');
-				}
-				else if (parameterType.IsGenericType || parameterType.IsArray)
-				{
-					WriteSingleValueCollection(parameter, sb, databaseType);
-				}
 				else
-				{
-					WriteSingleValuePrimitive(parameter, sb, databaseType);
-				}
+					WriteArgument(parameter, sb, databaseType);
 				isFirst = false;
 			}
 			return sb.ToString();
+		}
+
+		// Writes ONE argument of the blob ArgumentsAsString produces, without its separator.
+		// JournalArguments uses it to re-write a single slot whose value is only known under
+		// the write lock.
+		internal void WriteArgument(Parameter parameter, StringBuilder sb, DatabaseType databaseType)
+		{
+			ArgumentNullException.ThrowIfNull(parameter);
+			ArgumentNullException.ThrowIfNull(sb);
+			if (databaseType < 0) throw new ArgumentOutOfRangeException(nameof(databaseType));
+
+			Type parameterType = parameter.ParameterType;
+			if (parameter.ParameterModifier == Parameter.Out)
+			{
+				// Out is always a placeholder, scalar OR collection: its value is not persisted
+				// and is recomputed by re-execution on replay. This must precede the collection
+				// check below so a collection-typed Out also writes '?', staying symmetric with
+				// LoadArguments (which reads '?' for any Out regardless of type).
+				sb.Append('?');
+			}
+			else if (parameter.GetValue() == null)
+			{
+				// A null argument (nullable In/InOut) is journaled as '?' and restored to
+				// null by LoadArguments; without this it would fall into the primitive writer
+				// and unbox (int)null.
+				//
+				// The marker is only readable back into a NULLABLE slot: LoadArguments assigns
+				// null, and Parameter's In/InOut guard rejects null on a non-nullable declared
+				// type. Emitting it into a non-nullable slot would therefore write a row the
+				// reader cannot accept — and because rehydration is permissive, the act would
+				// silently DISAPPEAR from rebuilt state one restart later instead of failing.
+				// An empty non-nullable slot at write time means the value never reached this
+				// set (an Eval whose computed value was deposited elsewhere is the shape that
+				// exposed this), so fail HERE, where the defect is, naming the parameter.
+				if (!parameter.IsNullable)
+				{
+					throw new LanguageException($"Parameter '{parameter.Name}' of type '{parameterType.Name}' has no value; " +
+						"a non-nullable argument cannot be journaled as the null placeholder because it could not be read back.");
+				}
+				sb.Append('?');
+			}
+			else if (parameterType.IsGenericType || parameterType.IsArray)
+			{
+				WriteSingleValueCollection(parameter, sb, databaseType);
+			}
+			else
+			{
+				WriteSingleValuePrimitive(parameter, sb, databaseType);
+			}
+		}
+
+		// Serializes the arguments for the journal BEFORE the command takes the write lock, so
+		// that work runs while requests are still parallel. See JournalArguments for the slots
+		// that are completed under the lock.
+		internal JournalArguments PrepareJournalArguments(DatabaseType databaseType)
+		{
+			if (databaseType < 0) throw new ArgumentOutOfRangeException(nameof(databaseType));
+			return new JournalArguments(parameters, this, databaseType);
 		}
 
 		internal void LoadArguments(string agumentsAsString)
@@ -1242,10 +1409,21 @@ namespace Puppeteer
 					if (agumentsAsString[position] != '?') throw new LanguageException("Parameter definition is not valid");
 					position++;
 
-					object dummyValue = DefaultValueForType(parameter.ParameterType);
-					if (dummyValue != null)
+					// A nullable Out starts empty, as it does in the caller's own set: seeding the
+					// stored type's default would hand a body that never assigns it a value the
+					// caller did not declare (an int? read back as 0 instead of null) whenever the
+					// set is rebuilt from text, as on the member a Stage forwards a command to.
+					if (parameter.IsNullable)
 					{
-						this[parameter.ParameterModifier, parameter.Name, parameter.ParameterType] = dummyValue;
+						parameter.WriteBackComputedValue(null);
+					}
+					else
+					{
+						object dummyValue = DefaultValueForType(parameter.ParameterType);
+						if (dummyValue != null)
+						{
+							this[parameter.ParameterModifier, parameter.Name, parameter.ParameterType] = dummyValue;
+						}
 					}
 				}
 				else if (agumentsAsString[position] == '?')
@@ -1445,40 +1623,30 @@ namespace Puppeteer
 		private object ValueCollectionString(string agumentsAsString, ref int position)
 		{
 			List<string> list = new List<string>();
-			bool isFirstLetter = true;
 			if (agumentsAsString[position] != '{') throw new LanguageException("Parameter definition is not valid");
 			position++;
-			int startPosition = position;
+			if (position >= agumentsAsString.Length) throw new LanguageException("Parameter definition is not valid");
 			if (agumentsAsString[position] == '}')
 			{
 				position++;
 				return Enumerable.Empty<string>();
 			}
 
-			while (position < agumentsAsString.Length)
+			// Each element is read by the scalar literal reader, so a ',' or '}' inside an
+			// element is consumed as content and only the separator AFTER the closing quote counts.
+			while (true)
 			{
-				if (isFirstLetter)
+				if (agumentsAsString[position] == '?')
 				{
-					if (agumentsAsString[position] != '\'') throw new LanguageException("Parameter definition is not valid");
-					isFirstLetter = false;
-				}
-				else if (agumentsAsString[position] == ',' && agumentsAsString[position - 1] == '\'')
-				{
-					list.Add(agumentsAsString.AsSpan(startPosition + 1, position - startPosition - 2).ToString());
-					startPosition = position + 1;
-					isFirstLetter = true;
-				}
-				else if (agumentsAsString[position] == '}')
-				{
-					list.Add(agumentsAsString.AsSpan(startPosition + 1, position - startPosition - 2).ToString());
+					// The null element marker written by AppendStringElement.
 					position++;
-					break;
+					list.Add(null);
 				}
-				else if (position >= agumentsAsString.Length)
-				{
-					throw new LanguageException("Parameter definition is not valid");
-				}
-				position++;
+				else list.Add(ValueString(agumentsAsString, ref position));
+				if (position >= agumentsAsString.Length) throw new LanguageException("Parameter definition is not valid");
+				char separator = agumentsAsString[position++];
+				if (separator == '}') break;
+				if (separator != ',') throw new LanguageException("Parameter definition is not valid");
 			}
 			return list;
 		}
@@ -1604,12 +1772,12 @@ namespace Puppeteer
 			{
 				if (agumentsAsString[position] == ',')
 				{
-					list.Add(DateTime.Parse(agumentsAsString.AsSpan(startPosition, position - startPosition), CultureInfo.InvariantCulture));
+					list.Add(DateTime.Parse(agumentsAsString.AsSpan(startPosition, position - startPosition), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
 					startPosition = position + 1;
 				}
 				else if (agumentsAsString[position] == '}')
 				{
-					list.Add(DateTime.Parse(agumentsAsString.AsSpan(startPosition, position - startPosition), CultureInfo.InvariantCulture));
+					list.Add(DateTime.Parse(agumentsAsString.AsSpan(startPosition, position - startPosition), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
 					position++;
 					break;
 				}
@@ -1658,7 +1826,7 @@ namespace Puppeteer
 			}
 			else if (parameterType == typeof(DateTime))
 			{
-				parameter.SetParsedScalar(DateTime.Parse(Value(agumentsAsString, ref position), CultureInfo.InvariantCulture));
+				parameter.SetParsedScalar(DateTime.Parse(Value(agumentsAsString, ref position), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind));
 			}
 			else if (parameterType == typeof(decimal))
 			{
@@ -1684,22 +1852,40 @@ namespace Puppeteer
 			return agumentsAsString.AsSpan(startPosition, position - startPosition);
 		}
 
-		private ReadOnlySpan<char> ValueString(string agumentsAsString, ref int position)
+		// Reads one quoted literal as the exact inverse of LiteralString.Write: the literal ends
+		// at the first UNESCAPED quote, and \' and \\ decode to ' and \. Any other backslash pair
+		// is kept verbatim, as Parser.UnquoteLiteral does for script text. The end of the value
+		// must be decided by the escape, never by what follows the quote: a value may itself
+		// contain "'," or "}", which are the very characters the surrounding blob delimits on.
+		private string ValueString(string agumentsAsString, ref int position)
 		{
-			int startPosition = position;
-			if (agumentsAsString[position++] != '\'') throw new LanguageException("Parameter definition is not valid");
+			if (position >= agumentsAsString.Length || agumentsAsString[position++] != '\'') throw new LanguageException("Parameter definition is not valid");
 			int stringStart = position;
-			while (position < agumentsAsString.Length)
+			StringBuilder decoded = null;
+			while (true)
 			{
-				if (agumentsAsString[position] == '\'' && agumentsAsString.Length == position + 1) break;
-				if ((agumentsAsString[position] == '\'' && agumentsAsString[position + 1] == ',')) break;
+				if (position >= agumentsAsString.Length) throw new LanguageException("Parameter definition is not valid");
+				char current = agumentsAsString[position];
+				if (current == '\'') break;
+				if (current == '\\' && position + 1 < agumentsAsString.Length)
+				{
+					char next = agumentsAsString[position + 1];
+					if (next == '\'' || next == '\\')
+					{
+						decoded ??= new StringBuilder(agumentsAsString, stringStart, position - stringStart, agumentsAsString.Length - stringStart);
+						decoded.Append(next);
+					}
+					else decoded?.Append(current).Append(next);
+					position += 2;
+					continue;
+				}
+				decoded?.Append(current);
 				position++;
 			}
 			int stringEnd = position;
-			if (agumentsAsString[position++] != '\'') throw new LanguageException("Parameter definition is not valid");
-			return agumentsAsString.AsSpan(stringStart, stringEnd - stringStart);
+			position++;
+			return decoded == null ? agumentsAsString.Substring(stringStart, stringEnd - stringStart) : decoded.ToString();
 		}
-
 		private void WriteSingleValueCollection(Parameter parameter, StringBuilder sb, DatabaseType databaseType)
 		{
 			Type parameterType = parameter.ParameterType;
@@ -1893,10 +2079,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				if (value.Hour == 00 && value.Minute == 00 && value.Second == 00)
-					sb.Append(value.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture));
-				else
-					sb.Append(value.ToString("MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture));
+				AppendRoundTrip(value, sb);
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -1935,7 +2118,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				sb.Append(value);
+				sb.Append(value.ToString(CultureInfo.InvariantCulture));
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -1948,7 +2131,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				sb.Append(value);
+				sb.Append(value.ToString(CultureInfo.InvariantCulture));
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -1961,7 +2144,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				sb.Append(value);
+				sb.Append(value.ToString(CultureInfo.InvariantCulture));
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -1974,10 +2157,25 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				sb.Append(value);
+				sb.Append(value.ToString(CultureInfo.InvariantCulture));
 				isFirst = false;
 			}
 			sb.Append('}');
+		}
+
+		// A null element is journaled as the bare '?' marker, the same one a null scalar uses,
+		// and ValueCollectionString reads it back as null. An element literal always starts with
+		// a quote, so the marker cannot be confused with a value. Without it the element writer
+		// rejected the null AFTER the command had already run: memory advanced, the journal row
+		// was never written, and the act vanished on the next restart.
+		private static void AppendStringElement(string value, StringBuilder sb, DatabaseType databaseType)
+		{
+			if (value == null)
+			{
+				sb.Append('?');
+				return;
+			}
+			LiteralString.Write(sb, value, databaseType);
 		}
 
 		private void Append(string[] values, StringBuilder sb, DatabaseType databaseType)
@@ -1987,7 +2185,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				LiteralString.Write(sb, value, databaseType);
+				AppendStringElement(value, sb, databaseType);
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -2013,10 +2211,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				if (value.Hour == 00 && value.Minute == 00 && value.Second == 00)
-					sb.Append(value.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture));
-				else
-					sb.Append(value.ToString("MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture));
+				AppendRoundTrip(value, sb);
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -2056,7 +2251,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				sb.Append(value);
+				sb.Append(value.ToString(CultureInfo.InvariantCulture));
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -2097,7 +2292,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				LiteralString.Write(sb, value, databaseType);
+				AppendStringElement(value, sb, databaseType);
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -2123,10 +2318,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				if (value.Hour == 00 && value.Minute == 00 && value.Second == 00)
-					sb.Append(value.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture));
-				else
-					sb.Append(value.ToString("MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture));
+				AppendRoundTrip(value, sb);
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -2166,7 +2358,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				sb.Append(value);
+				sb.Append(value.ToString(CultureInfo.InvariantCulture));
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -2179,7 +2371,7 @@ namespace Puppeteer
 			foreach (var value in values)
 			{
 				if (!isFirst) sb.Append(',');
-				LiteralString.Write(sb, value, databaseType);
+				AppendStringElement(value, sb, databaseType);
 				isFirst = false;
 			}
 			sb.Append('}');
@@ -2197,10 +2389,26 @@ namespace Puppeteer
 
 		private void Append(DateTime value, StringBuilder sb)
 		{
-			if (value.Hour == 00 && value.Minute == 00 && value.Second == 00)
-				sb.Append(value.ToString("MM/dd/yyyy", CultureInfo.InvariantCulture));
-			else
-				sb.Append(value.ToString("MM/dd/yyyy HH:mm:ss", CultureInfo.InvariantCulture));
+			AppendRoundTrip(value, sb);
+		}
+
+		// The arguments blob is a private codec, not the DSL script plane and not the view: the
+		// only thing it owes a datetime is that the value read back IS the value written. So it
+		// uses the round-trip format ("O"), the one shape .NET guarantees reproduces both the
+		// full 100 ns resolution and the DateTimeKind under the invariant culture.
+		//
+		// It is deliberately a SINGLE shape. The previous writer chose between a bare date and a
+		// second-grained date-time by inspecting the hour/minute/second, which cannot tell a
+		// date-only value apart from an instant that merely happens to fall on midnight: a
+		// midnight value carrying a fraction took the bare-date branch and lost the whole
+		// time-of-day. A format the writer picks from a partial look at the value is a format
+		// that can misrepresent it.
+		//
+		// "O" contains no ',' and no '}', so it stays transparent to the scalar and collection
+		// readers, which delimit on exactly those two characters.
+		private static void AppendRoundTrip(DateTime value, StringBuilder sb)
+		{
+			sb.Append(value.ToString("O", CultureInfo.InvariantCulture));
 		}
 
 		private void Append(bool value, StringBuilder sb)
@@ -2210,12 +2418,12 @@ namespace Puppeteer
 
 		private void Append(int value, StringBuilder sb)
 		{
-			sb.Append(value);
+			sb.Append(value.ToString(CultureInfo.InvariantCulture));
 		}
 
 		private void Append(long value, StringBuilder sb)
 		{
-			sb.Append(value);
+			sb.Append(value.ToString(CultureInfo.InvariantCulture));
 		}
 
 		private void Append(string value, StringBuilder sb, DatabaseType databaseType)
@@ -2272,6 +2480,35 @@ namespace Puppeteer
 
 			var declarations = ParametersAsString();
 			var arguments = ArgumentsAsString(databaseType);
+
+			var sb = new StringBuilder(declarations.Length + 1 + arguments.Length);
+			sb.Append(declarations);
+			sb.Append('|');
+			sb.Append(arguments);
+			return sb.ToString();
+		}
+
+		// The transport form of a command a member FORWARDS to the member that executes it (a
+		// Stage's Cast to its Director). Same layout as SerializeForTransport, except that every
+		// Eval slot travels unresolved, as the '?' marker, whatever its declared type and whatever
+		// it holds here.
+		//
+		// An Eval is resolved where the act is lived: only the executing member holds the
+		// authoritative state and runs the acts in order, and it evaluates every Eval under its
+		// write lock, in the same act as the command (Program.LoadArguments recomputes them
+		// whatever value arrived). An answer computed by the forwarding member would come from
+		// state that may lag behind, and nothing would use it anyway. Writing the slot as an
+		// argument also failed outright for a non-nullable Eval, whose unresolved slot is empty:
+		// the journal's null marker is refused for a value type. The receiving side reads '?' in
+		// an Eval slot as "no value" for any declared type, so the marker needs no new grammar,
+		// and a receiver that predates this method reads it the same way.
+		internal string SerializeForForwarding(DatabaseType databaseType)
+		{
+			if (databaseType < 0) throw new ArgumentOutOfRangeException(nameof(databaseType));
+			if (!HasAnyParameter()) return string.Empty;
+
+			var declarations = ParametersAsString();
+			var arguments = ArgumentsAsString(databaseType, evalsPending: true);
 
 			var sb = new StringBuilder(declarations.Length + 1 + arguments.Length);
 			sb.Append(declarations);

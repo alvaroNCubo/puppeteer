@@ -31,6 +31,8 @@ namespace Puppeteer.EventSourcing.Interpreter.Libraries
 			this.instance = instance;
 		}
 
+		internal AstExpression Instance => instance;
+
 		protected internal override object GetTarget()
 		{
 			object result = instance.Execute();
